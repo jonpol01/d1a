@@ -14,8 +14,10 @@ D1A_ROUTES names a JSON file. Target URLs and keys come from that file only, nev
 Either route may be left out, and so may client_key_file. Without it every caller of the chat endpoint is routed: anyone
 who can reach the server can send work to the targets. With it, only a chat carrying `Authorization: Bearer <client key>`
 is routed (every chat when D1A_API_KEY is set, which the server then requires of every request), and any other chat is
-answered by D1A exactly as without routes. Routing runs before the chat endpoint parses the request, so D1A's own limits
-(its context, max_tokens) never stop a chat meant for another model.
+answered by D1A exactly as without routes. A chat sent with the header `x-d1a-route: none` is answered by D1A too, with
+no pass run: a client that wants D1A's own answer, never another model's (a chat app of its own), says so per request.
+Routing runs before the chat endpoint parses the request, so D1A's own limits (its context, max_tokens) never stop a chat
+meant for another model.
 
 - review: only a chat whose last message is the user's. One yes/no pass (IS_REVIEW) on that message, then review_request:
   a GitHub pull-request link with P(yes) >= 0.5 asks for that pull request's review; a fenced code block with P(yes) >=
@@ -386,6 +388,11 @@ def _carries(scope, key):
     return hmac.compare_digest(given, f"Bearer {key}".encode())
 
 
+def _asks_d1a(scope):
+    """Whether the request carries `x-d1a-route: none`: its client wants D1A's answer, never another model's."""
+    return any(k.lower() == b"x-d1a-route" and v.strip().lower() == b"none" for k, v in scope.get("headers", ()))
+
+
 def _reason(e):
     import httpx
     if isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException)): return "timeout"
@@ -491,6 +498,9 @@ class ChatRoutes:
         routes = self.routes() if scope["type"] == "http" and scope["method"] == "POST" and scope["path"] == PATH else None
         if routes is None or routes.client_key and not (self.keyed() or _carries(scope, routes.client_key)):
             return await self.app(scope, receive, send)
+        if _asks_d1a(scope):
+            log.info("route none (asked by the client)")
+            return await self.app(scope, receive, _tagged(send, {"x-d1a-route": "none"}))
         body, more = bytearray(), True
         while more:
             message = await receive()

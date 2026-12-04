@@ -138,6 +138,36 @@ def test_a_stream_sends_each_piece_as_it_comes_then_the_finish_and_done(monkeypa
     assert chunks[-1]["choices"][0]["finish_reason"] == "stop" and all(c["object"] == "chat.completion.chunk" for c in chunks)
 
 
+def test_a_stream_with_tools_sends_the_text_before_a_tool_call_as_it_comes_then_the_calls(monkeypatch):
+    """A chat app that always sends tools (a calculator) got its whole answer in one chunk, after 24 s and 38 s of an empty
+    screen. The text before the first <|tool_call> marker now streams as it comes; the calls follow once parsed."""
+    call = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Tokyo"}'}}
+    def fake_generate(model, tok, req, model_dir=None, model_name="d1a", on_text=None, between=None, cache=None, context=None):
+        for piece in ("Let me ", "check<", '|tool_call>call:get_weather{city:<|"|>Tokyo<|"|>}<tool_call|>'): on_text(piece)
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "Let me check", "tool_calls": [call]}}]}
+    monkeypatch.setattr(serve, "server_async", held(SimpleNamespace(loras=["one"])))
+    monkeypatch.setattr(openai_compat, "generate_chat", fake_generate)
+    tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
+    with TestClient(serve.app) as client:
+        r = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "weather?"}], "tools": tools, "stream": True})
+    events = [line.removeprefix("data: ") for line in r.text.splitlines() if line.startswith("data: ")]
+    chunks = [json.loads(e) for e in events[:-1]]
+    assert events[-1] == "[DONE]" and chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+    assert [c["choices"][0]["delta"] for c in chunks] == [{"role": "assistant", "content": ""}, {"content": "Let me "}, {"content": "check"},
+                                                          {"tool_calls": [call | {"index": 0}]}, {}]
+
+
+@pytest.mark.parametrize("answer", ["a plain answer, 1 < 2", "an answer ending on a marker's start <|tool", "text then <|tool_call>call:f{}<tool_call|>",
+                                    "<|tool_call>call:f{}<tool_call|>", "cut short <|tool_call>call:f{a:"])
+def test_the_streamed_text_is_exactly_the_text_before_the_first_tool_call(answer):
+    """However the answer is split into pieces, what streams is what an unstreamed answer gives as its text: nothing of a
+    call's markup, nothing held back from an answer without one."""
+    for size in (1, 2, 5, len(answer)):
+        text = openai_compat.TextBeforeCalls()
+        sent = "".join(text(answer[i:i + size]) for i in range(0, len(answer), size)) + text.rest()
+        assert sent == openai_compat.tool_calls_of(answer)[0], size
+
+
 def test_the_server_prints_each_chats_log_line(capsys, monkeypatch):
     """The chat's log line (prompt tokens, cached tokens, time) reaches the server's output, where the serving Mac's
     LaunchAgent log keeps it; without a handler Python dropped it."""

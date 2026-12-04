@@ -215,6 +215,20 @@ def test_a_client_key_restricts_routing_to_the_chats_that_carry_it(monkeypatch, 
     assert refused.status_code == 401 and content(keyed) == REVIEW_TEXT and len(review.requests) == 2
 
 
+def test_a_chat_sent_with_x_d1a_route_none_is_answered_by_d1a_with_no_pass_run(monkeypatch, tmp_path, targets):
+    """A client that wants D1A's own answer (a chat app of its own) says so per request: a review request is not
+    forwarded, no pass runs, and the answer, streamed or not, carries x-d1a-route: none. Without the header it is routed."""
+    review, large = targets(json_reply(200, {"text": REVIEW_TEXT})), targets(json_reply(200, LARGE_REPLY))
+    calls = configure(tmp_path, monkeypatch, review_url=review.url, large_url=large.url, p=0.99, tiers={f"review {LINK}": "large"})
+    with TestClient(serve.app) as client:
+        plain = chat(client, f"review {LINK}", headers=SIGNED | {"x-d1a-route": "None"})
+        stream = chat(client, f"review {LINK}", stream=True, headers=SIGNED | {"x-d1a-route": "none"})
+        routed = chat(client, f"review {LINK}")
+    assert content(plain) == D1A_TEXT and streamed(stream)[0] == D1A_TEXT and plain.headers["x-d1a-route"] == stream.headers["x-d1a-route"] == "none"
+    assert content(routed) == REVIEW_TEXT and len(review.requests) == 1 and large.requests == []
+    assert calls["p"] == calls["tier"] == [f"review {LINK}"] and len(calls["chat"]) == 2
+
+
 # --- review ---------------------------------------------------------------------------------------------------------------
 
 def test_a_review_request_is_forwarded_and_its_text_returned_verbatim(monkeypatch, tmp_path, targets, caplog):

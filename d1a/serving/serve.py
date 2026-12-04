@@ -645,25 +645,26 @@ async def chat_completions(req: openai_compat.ChatRequest):
     """OpenAI-compatible chat, answered by the served model with its D1A adapter switched off (the instruction-tuned base
     exactly), on the model thread between decision batches; decisions that arrive meanwhile are answered between its
     tokens (Server.between_tokens, d1a.serving.openai_compat). stream=true sends the answer
-    token by token; with tools it is sent whole, once the tool calls can be parsed."""
+    token by token; with tools, its text before the first tool call, then the tool calls once they can be parsed."""
     async with server_async() as s:   # a prompt past the context is refused at once, on this thread: not after the chats queued on the model, and before any stream byte
         chat_server_check(s)
         context = openai_compat.context_length(chat_model_dir(s), CHAT_CONTEXT)
         if context is not None:
             try: await asyncio.to_thread(openai_compat.check_context, s.tok, req, context)
             except openai_compat.ContextTooLong as e: return JSONResponse(e.body(), 400)
-    if req.stream and not req.tools:
+    if req.stream:
         return StreamingResponse(chat_stream(req), media_type="text/event-stream")
     async with server_async() as s:
         chat_server_check(s)
         model_dir = chat_model_dir(s)
         try: body = await asyncio.wrap_future(s.run_task(lambda model, tok: openai_compat.generate_chat(model, tok, req, model_dir, CHAT_NAME, between=s.between_tokens, cache=chat_cache(s), context=context)))
         except openai_compat.ContextTooLong as e: return JSONResponse(e.body(), 400)
-    return StreamingResponse(openai_compat.stream_chunks(body), media_type="text/event-stream") if req.stream else body
+    return body
 
 
 async def chat_stream(req):
     """The token-by-token stream: the model thread puts each new piece on a queue, this generator sends it as a chunk.
+    With tools, only the text before the first tool call is sent as it comes; the calls follow once the answer is whole.
     The server is held for the whole stream, so an idle unload never takes the model away mid-answer."""
     async with server_async() as s:
         chat_server_check(s)
@@ -673,11 +674,20 @@ async def chat_stream(req):
         future = s.run_task(lambda model, tok: openai_compat.generate_chat(model, tok, req, model_dir, CHAT_NAME, on_text=pieces.put, between=s.between_tokens, cache=chat_cache(s), context=context))
         future.add_done_callback(lambda _: pieces.put(done))
         body_id, created, name = f"chatcmpl-{uuid.uuid4().hex}", int(time.time()), req.model or CHAT_NAME
+        text = openai_compat.TextBeforeCalls() if req.tools else None
         yield openai_compat.chunk(body_id, created, name, {"role": "assistant", "content": ""})
         while (piece := await asyncio.to_thread(pieces.get)) is not done:
-            yield openai_compat.chunk(body_id, created, name, {"content": piece})
-        body = future.result()
-        yield openai_compat.chunk(body_id, created, name, {}, body["choices"][0]["finish_reason"])
+            if text is not None:
+                piece = text(piece)
+            if piece:
+                yield openai_compat.chunk(body_id, created, name, {"content": piece})
+        choice = future.result()["choices"][0]
+        if text is not None:
+            if rest := text.rest():
+                yield openai_compat.chunk(body_id, created, name, {"content": rest})
+            if calls := choice["message"].get("tool_calls"):
+                yield openai_compat.chunk(body_id, created, name, {"tool_calls": [{**c, "index": i} for i, c in enumerate(calls)]})
+        yield openai_compat.chunk(body_id, created, name, {}, choice["finish_reason"])
         yield "data: [DONE]\n\n"
 
 
