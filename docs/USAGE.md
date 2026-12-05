@@ -229,7 +229,7 @@ Unset, the endpoint is unchanged.
 ```json
 {"routes": [
   {"name": "review", "target": {"kind": "review", "url": "http://127.0.0.1:<port>/v1/review", "key_file": "<secret file>", "timeout_s": 300},
-   "repos": ["<owner>/*"], "is_review_min_p": 0.8},
+   "repos": ["<owner>/*"], "is_review_min_p": 0.8, "max_in_flight": 1},
   {"name": "large", "target": {"kind": "openai", "url": "http://127.0.0.1:<port>/v1/chat/completions", "model": "<model name>", "key_file": "<secret file>", "timeout_s": 900},
    "max_in_flight": 2, "min_tier": "large"}]}
 ```
@@ -280,8 +280,12 @@ The review service's `text` comes back verbatim, whatever its status, so its own
 the user. D1A never writes review text itself; instead it sends one of these fixed replies:
 - no pull request named, or two: "Which pull request? Send its link and I'll have it reviewed.";
 - a repository not in `repos`: "That repository is not on the review list — no review was written.";
-- a review already running (one runs at a time): "The reviewer is busy — no review was written. Try again in a few minutes.";
+- every review slot taken (`max_in_flight`, below): "The reviewer is busy — no review was written. Try again in a few minutes.";
 - no reply text (connection refused, timeout, a status without text): "reviewer unavailable — no review was written.".
+
+At most `max_in_flight` reviews (a whole number from 1 to 8, default 1) go to the review service at once. Another one
+is not queued: it gets the busy reply at once. Set it to what the review service serves at once; a service that runs one
+review at a time keeps the default.
 
 A streamed review sends the role chunk at once, then a keep-alive comment every 10 s, then the text. A client that
 leaves stops its review. `tools` are ignored.
