@@ -68,6 +68,8 @@ CHAT_LOG = setting("D1A_CHAT_LOG") == "1"                           # print a li
 CHAT_CONTEXT = int(setting("D1A_CHAT_CONTEXT") or 0) or None       # a chat's prompt + completion cap below the model's context; unset: the model's
 CHAT_CACHE_MB = int(setting("D1A_CHAT_CACHE_MB"))                   # the chat prompt cache's budget (openai_compat.PromptCache); 0 disables
 CHAT_NAME = setting("D1A_CHAT_NAME")                                # the model id /v1/chat/completions answers as (#274)
+CHAT_BATCH = max(1, int(setting("D1A_CHAT_BATCH") or 1))           # chats decoded together on PyTorch (#444); 1: one at a time, as before
+CHAT_BATCH_TOKENS = int(setting("D1A_CHAT_BATCH_TOKENS") or 32768)  # prompt + max_tokens over the chats batched at once
 ROUTES_FILE = setting("D1A_ROUTES")                                 # set = route chats to other models (d1a.serving.routes, #419); needs D1A_API_KEY
 EMBED_GGUF, EMBED_NAME = setting("D1A_EMBED_GGUF"), setting("D1A_EMBED_NAME")   # /v1/embeddings: a GGUF embedder via llama.cpp; unset = off
 API_KEY = setting("D1A_API_KEY")                                  # unset = open server; set = require Authorization: Bearer <key>, as the TypeSafe clients always send
@@ -150,6 +152,7 @@ class Server:
     release_date: str = field(default="")   # for the TypeSafe model card; resolved once (may ask the Hub)
     batch_ms: deque = field(default_factory=lambda: deque(maxlen=512))   # model time of the most recent batches (latency_summary)
     chat_prompts: object = None   # the chat's openai_compat.PromptCache, made by the first chat; it goes with the server at an idle unload
+    batcher: object = None        # chat_batch.Batcher when D1A_CHAT_BATCH > 1 on PyTorch (#444): chats decode together, not one task each
 
     def __post_init__(self):
         self.release_date = self.release_date or self.checkpoint.release_date()
@@ -165,6 +168,9 @@ class Server:
         # Process-wide, so close() puts it back.
         self.switch_interval = sys.getswitchinterval()
         sys.setswitchinterval(0.0005)
+        if CHAT_BATCH > 1 and getattr(self.model, "backend", None) == "torch":
+            from d1a.serving import chat_batch
+            self.batcher = chat_batch.Batcher(self.model, CHAT_BATCH, CHAT_BATCH_TOKENS)
         self.thread = threading.Thread(target=self._work, name="d1a-model", daemon=True)
         self.thread.start()
         atexit.register(self.close)   # a daemon thread killed inside a CUDA call at interpreter exit aborts the process
@@ -180,6 +186,8 @@ class Server:
             self.queue.get_nowait()[1].set_exception(RuntimeError("the server stopped")); self.queue.task_done()
         while not self.tasks.empty():
             self.tasks.get_nowait()[1].set_exception(RuntimeError("the server stopped"))
+        if self.batcher is not None:
+            self.batcher.close(RuntimeError("the server stopped"))
         sys.setswitchinterval(self.switch_interval)
 
     def submit(self, rec, media=None, use_case=None, cache=True):
@@ -223,6 +231,9 @@ class Server:
                     with self.lock: done.set_result(fn(self.model, self.tok))
                 except Exception as e:
                     traceback.clear_frames(e.__traceback__); done.set_exception(e)
+                continue
+            if self.batcher is not None and self.batcher.busy():   # chats decoding: one tick, the decisions waiting answered inside it
+                with self.lock: self.batcher.tick(self.between_tokens)
                 continue
             try: batch = [self.queue.get(timeout=0.05)]
             except queue.Empty:
@@ -657,9 +668,20 @@ async def chat_completions(req: openai_compat.ChatRequest):
     async with server_async() as s:
         chat_server_check(s)
         model_dir = chat_model_dir(s)
-        try: body = await asyncio.wrap_future(s.run_task(lambda model, tok: openai_compat.generate_chat(model, tok, req, model_dir, CHAT_NAME, between=s.between_tokens, cache=chat_cache(s), context=context)))
+        try: body = await asyncio.wrap_future(start_chat(s, req, model_dir, context)[0])
         except openai_compat.ContextTooLong as e: return JSONResponse(e.body(), 400)
     return body
+
+
+def start_chat(s, req, model_dir, context, on_text=None):
+    """The chat on the model thread: one task, as before, or with D1A_CHAT_BATCH > 1 on PyTorch a job the batcher decodes
+    together with the other chats (#444). -> (a Future of the response body, the ChatJob or None)"""
+    if getattr(s, "batcher", None) is None:
+        return s.run_task(lambda model, tok: openai_compat.generate_chat(model, tok, req, model_dir, CHAT_NAME, on_text=on_text, between=s.between_tokens, cache=chat_cache(s), context=context)), None
+    from d1a.serving import chat_batch
+    p = openai_compat.prepare_chat(s.tok, req, model_dir, context)   # ContextTooLong here, before any prefill
+    job = chat_batch.ChatJob(req, s.tok, p, openai_compat.eos_ids(s.tok, model_dir), on_text, CHAT_NAME)
+    return s.batcher.submit(job), job
 
 
 async def chat_stream(req):
@@ -671,24 +693,28 @@ async def chat_stream(req):
         pieces, done = queue.Queue(), object()
         model_dir = chat_model_dir(s)
         context = openai_compat.context_length(model_dir, CHAT_CONTEXT)
-        future = s.run_task(lambda model, tok: openai_compat.generate_chat(model, tok, req, model_dir, CHAT_NAME, on_text=pieces.put, between=s.between_tokens, cache=chat_cache(s), context=context))
+        future, job = start_chat(s, req, model_dir, context, on_text=pieces.put)
         future.add_done_callback(lambda _: pieces.put(done))
-        body_id, created, name = f"chatcmpl-{uuid.uuid4().hex}", int(time.time()), req.model or CHAT_NAME
-        text = openai_compat.TextBeforeCalls() if req.tools else None
-        yield openai_compat.chunk(body_id, created, name, {"role": "assistant", "content": ""})
-        while (piece := await asyncio.to_thread(pieces.get)) is not done:
+        try:
+            body_id, created, name = f"chatcmpl-{uuid.uuid4().hex}", int(time.time()), req.model or CHAT_NAME
+            text = openai_compat.TextBeforeCalls() if req.tools else None
+            yield openai_compat.chunk(body_id, created, name, {"role": "assistant", "content": ""})
+            while (piece := await asyncio.to_thread(pieces.get)) is not done:
+                if text is not None:
+                    piece = text(piece)
+                if piece:
+                    yield openai_compat.chunk(body_id, created, name, {"content": piece})
+            choice = future.result()["choices"][0]
             if text is not None:
-                piece = text(piece)
-            if piece:
-                yield openai_compat.chunk(body_id, created, name, {"content": piece})
-        choice = future.result()["choices"][0]
-        if text is not None:
-            if rest := text.rest():
-                yield openai_compat.chunk(body_id, created, name, {"content": rest})
-            if calls := choice["message"].get("tool_calls"):
-                yield openai_compat.chunk(body_id, created, name, {"tool_calls": [{**c, "index": i} for i, c in enumerate(calls)]})
-        yield openai_compat.chunk(body_id, created, name, {}, choice["finish_reason"])
-        yield "data: [DONE]\n\n"
+                if rest := text.rest():
+                    yield openai_compat.chunk(body_id, created, name, {"content": rest})
+                if calls := choice["message"].get("tool_calls"):
+                    yield openai_compat.chunk(body_id, created, name, {"tool_calls": [{**c, "index": i} for i, c in enumerate(calls)]})
+            yield openai_compat.chunk(body_id, created, name, {}, choice["finish_reason"])
+            yield "data: [DONE]\n\n"
+        finally:   # a client that left stops its batched chat (#444)
+            if job is not None:
+                job.cancel.set()
 
 
 @app.post("/v1/embeddings")
