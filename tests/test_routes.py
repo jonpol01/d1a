@@ -72,13 +72,13 @@ def targets():
 
 
 def configure(tmp_path, monkeypatch, review_url=None, large_url=None, timeout_s=5, p=0.0, tiers=None, repos=("jonpol01/*",),
-              client_key=False, large=None):
-    """Routes from a real D1A_ROUTES file (a client key only with client_key; `large`: more fields for the large route),
+              client_key=False, large=None, review=None):
+    """Routes from a real D1A_ROUTES file (a client key only with client_key; `large` / `review`: more fields for that route),
     no D1A_API_KEY, stand-in passes (P(yes) = p, tier by text from `tiers`, default small) and a
     stand-in D1A chat. -> the calls the passes and D1A's chat got."""
     key_file = tmp_path / "key"; key_file.write_text(KEY + "\n", encoding="utf-8")
     spec = []
-    if review_url: spec.append({"name": "review", "target": {"kind": "review", "url": review_url, "key_file": str(key_file), "timeout_s": timeout_s}, "repos": list(repos)})
+    if review_url: spec.append({"name": "review", "target": {"kind": "review", "url": review_url, "key_file": str(key_file), "timeout_s": timeout_s}, "repos": list(repos)} | (review or {}))
     if large_url: spec.append({"name": "large", "target": {"kind": "openai", "url": large_url, "model": "big-model", "key_file": str(key_file), "timeout_s": timeout_s}} | (large or {}))
     client_key_file = tmp_path / "client-key"; client_key_file.write_text(CLIENT_KEY, encoding="utf-8")
     (tmp_path / "routes.json").write_text(json.dumps({"routes": spec} | ({"client_key_file": str(client_key_file)} if client_key else {})), encoding="utf-8")
@@ -349,6 +349,26 @@ def test_a_second_review_while_one_runs_is_told_the_reviewer_is_busy(monkeypatch
         again = chat(client, f"review {LINK}")
     assert content(busy) == routes.BUSY and busy.headers["x-d1a-route-error"] == "busy"
     assert content(first[0]) == content(again) == REVIEW_TEXT and len(review.requests) == 2
+
+
+def test_review_max_in_flight_lets_that_many_reviews_run_at_once_and_one_more_is_told_the_reviewer_is_busy(monkeypatch, tmp_path, targets):
+    """max_in_flight 2 on the review route: two reviews reach the service together; a third while both run gets the busy
+    reply at once (reviews are never queued); once they end, the next goes through."""
+    release, started = threading.Event(), threading.Semaphore(0)
+    review = targets(lambda h, b: (started.release(), release.wait(5))[1] and (200, "application/json", json.dumps({"text": REVIEW_TEXT}).encode()))
+    configure(tmp_path, monkeypatch, review_url=review.url, p=0.99, review={"max_in_flight": 2})
+    assert serve.app.state.routes.review.max_in_flight == 2
+    with TestClient(serve.app) as client:
+        first = []
+        runs = [threading.Thread(target=lambda: first.append(chat(client, f"review {LINK}"))) for _ in range(2)]
+        for t in runs: t.start()
+        assert started.acquire(timeout=5) and started.acquire(timeout=5), "both reviews reached the service at once"
+        t0 = time.time(); busy = chat(client, f"review {LINK}"); took = time.time() - t0
+        release.set()
+        for t in runs: t.join(5)
+        again = chat(client, f"review {LINK}")
+    assert content(busy) == routes.BUSY and busy.headers["x-d1a-route-error"] == "busy" and took < 2
+    assert [content(r) for r in first] == [REVIEW_TEXT] * 2 and content(again) == REVIEW_TEXT and len(review.requests) == 3
 
 
 def test_a_streamed_review_sends_the_role_chunk_keep_alives_then_the_text(monkeypatch, tmp_path, targets):
@@ -661,6 +681,10 @@ def test_startup_refuses_a_bad_routes_file_and_says_when_routes_are_open_to_ever
     good = {"name": "review", "target": {"kind": "review", "url": "http://127.0.0.1:1/v1/review", "key_file": str(key_file)}, "repos": ["jonpol01/*"]}
     path = tmp_path / "routes.json"; path.write_text(json.dumps({"routes": [good]}), encoding="utf-8")
     assert serve.load_routes(None, None) is None and serve.load_routes(str(path), "k").review.target.timeout_s == 300
+    assert serve.load_routes(str(path), "k").review.max_in_flight == 1, "one review at a time unless the file says more"
+    path.write_text(json.dumps({"routes": [good | {"max_in_flight": 8}]}), encoding="utf-8")
+    assert serve.load_routes(str(path), "k").review.max_in_flight == 8
+    path.write_text(json.dumps({"routes": [good]}), encoding="utf-8")
     assert "open to every caller" not in capsys.readouterr().out
     assert serve.load_routes(str(path), None).review is not None and "open to every caller" in capsys.readouterr().out
     client_key = tmp_path / "client"; client_key.write_text(CLIENT_KEY, encoding="utf-8")
@@ -670,7 +694,8 @@ def test_startup_refuses_a_bad_routes_file_and_says_when_routes_are_open_to_ever
     client_key.write_text("two words", encoding="utf-8")
     with pytest.raises(SystemExit, match="client key file must hold one key"):
         serve.load_routes(str(path), None)
-    bad = [good | {"is_review_minp": 0.9}, good | {"repos": ["*"]}, good | {"target": good["target"] | {"url": f"http://user:{KEY}@127.0.0.1/"}},
+    bad = [good | {"max_in_flight": v} for v in (0, 9, True, "2", 1.5, None)] + [
+           good | {"is_review_minp": 0.9}, good | {"repos": ["*"]}, good | {"target": good["target"] | {"url": f"http://user:{KEY}@127.0.0.1/"}},
            good | {"target": good["target"] | {"url": "file:///etc/passwd"}}, good | {"target": good["target"] | {"kind": "shell"}},
            {"name": "large", "target": {"kind": "openai", "url": "http://127.0.0.1:1/v1/chat/completions"}},
            {"name": "large", "target": {"kind": "openai", "url": "http://127.0.0.1:1/", "model": "m"}, "max_in_flight": 0},

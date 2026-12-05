@@ -7,7 +7,7 @@ D1A_ROUTES names a JSON file. Target URLs and keys come from that file only, nev
     {"client_key_file": "<secret file>",
      "routes": [
       {"name": "review", "target": {"kind": "review", "url": "http://127.0.0.1:<port>/v1/review", "key_file": "<secret file>", "timeout_s": 300},
-       "repos": ["<owner>/*", "<owner>/<repo>"], "is_review_min_p": 0.8},
+       "repos": ["<owner>/*", "<owner>/<repo>"], "is_review_min_p": 0.8, "max_in_flight": 1},
       {"name": "large", "target": {"kind": "openai", "url": "http://127.0.0.1:<port>/v1/chat/completions", "model": "<name>", "key_file": "<secret file>", "timeout_s": 900},
        "max_in_flight": 2, "min_tier": "large"}]}
 
@@ -24,7 +24,8 @@ meant for another model.
   0.5, or with a review verb when the block is code, for that code's; otherwise P(yes) >= is_review_min_p asks for the
   pull request named as owner/repo#n, or, with a review verb but none named, which one. The review service's text comes back verbatim. D1A never writes review text: a
   request naming no pull request or two, a repository not in `repos`, a busy or failed reviewer each get a fixed reply.
-  `tools` are ignored. One review runs at a time.
+  `tools` are ignored. At most max_in_flight (1 to 8, default 1) reviews are forwarded at once; another gets the busy reply
+  at once, never a wait.
 - large: the route preset (d1a.agents.presets, use case routing, fail-up advice) read on the first user message and the
   last three (tier_texts); the largest tier wins, so a "continue" mid-task stays with the large model, and so does an
   agent's tool turn (last message from a tool), whose tier is read the same way. At min_tier or above ("large" by default;
@@ -244,7 +245,7 @@ class Route:
     target: Target
     repos: tuple[str, ...] = ()   # review: "owner/repo" or "owner/*", lower case
     is_review_min_p: float = 0.8
-    max_in_flight: int = 1        # forwards at once: one review; large: max_in_flight in the file (2)
+    max_in_flight: int = 1        # forwards at once: review and large each take max_in_flight from the file (1 and 2 by default)
     min_tier: str = "large"       # large: the smallest tier sent to the target
     slots: "Slots" = field(init=False, repr=False, compare=False)   # review: taken without waiting; large: waited for
     health: "Health" = field(init=False, repr=False, compare=False)
@@ -331,11 +332,14 @@ def load(path):
         target = _target(r.get("target"), name)
         if target.kind in by_kind: raise ValueError(f"D1A_ROUTES: more than one route of kind {target.kind}")
         if target.kind == "review":
-            _keys(r, name, ("name", "target", "repos"), ("is_review_min_p",))
+            _keys(r, name, ("name", "target", "repos"), ("is_review_min_p", "max_in_flight"))
+            rcap = r.get("max_in_flight", 1)   # reviews forwarded at once (default one)
+            if isinstance(rcap, bool) or not isinstance(rcap, int) or not 1 <= rcap <= 8:
+                raise ValueError(f"D1A_ROUTES: {name}'s max_in_flight must be a whole number from 1 to 8")
             repos, pattern = r["repos"], re.compile(rf"{_OWNER}/(?:\*|{_REPO})")
             if not isinstance(repos, list) or not repos or not all(isinstance(p, str) and pattern.fullmatch(p) for p in repos):
                 raise ValueError(f'D1A_ROUTES: {name}\'s repos must be a non-empty list of "owner/repo" or "owner/*"')
-            by_kind["review"] = Route(name, target, tuple(p.lower() for p in repos), _number(r.get("is_review_min_p"), f"{name}'s is_review_min_p", 0, 1, 0.8))
+            by_kind["review"] = Route(name, target, tuple(p.lower() for p in repos), _number(r.get("is_review_min_p"), f"{name}'s is_review_min_p", 0, 1, 0.8), max_in_flight=rcap)
         else:
             _keys(r, name, ("name", "target"), ("max_in_flight", "min_tier"))
             cap, min_tier = r.get("max_in_flight", 2), r.get("min_tier", "large")
