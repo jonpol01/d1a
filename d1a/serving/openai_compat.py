@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -366,6 +366,66 @@ def pieces_torch(model, tok, prompt, limit, temperature, top_p, eos, between=Non
             past = res.past_key_values
 
 
+class Prepared(NamedTuple):
+    """A chat request ready for generation (prepare_chat): the rendered prompt and its token count, the system part (the
+    MLX prompt cache marks it), and the completion limit."""
+    prompt: str
+    prompt_tokens: int
+    system: str | None
+    limit: int
+
+
+def prepare_chat(tok, req, model_dir=None, context=None):
+    """The prompt of one chat request, checked against the context before any prefill (ContextTooLong). -> Prepared"""
+    messages = chat_messages(req)
+    prompt = tok.apply_chat_template(messages, tools=req.tools or None, tokenize=False, add_generation_prompt=True)
+    prompt_tokens = check_context(tok, req, context or context_length(model_dir), prompt)   # before any prefill
+    n_system = next((i for i, m in enumerate(messages) if m.get("role") != "system"), len(messages))
+    system = tok.apply_chat_template(messages[:n_system], tools=req.tools or None, tokenize=False) if 0 < n_system < len(messages) else None
+    system = system if system and prompt.startswith(system) else None   # a template that renders it differently alone: no mark
+    return Prepared(prompt, prompt_tokens, system, completion_limit(req))
+
+
+class Reply:
+    """One answer as its pieces arrive (generate_chat's loop, and each row of a batched chat): the text cut at the first stop
+    string, the new text handed to on_text, the completion tokens and the finish reason."""
+
+    def __init__(self, req, on_text=None):
+        self.stops = [s for s in ([req.stop] if isinstance(req.stop, str) else req.stop or []) if s]
+        self.on_text, self.text, self.sent, self.finish, self.completion_tokens = on_text, "", 0, "length", 0
+
+    def feed(self, piece, n, ended):
+        """One step's piece (n: completion tokens so far; ended: its finish reason, or None). -> True when a stop string
+        ended the answer (nothing after it is ever sent); the caller also stops on `ended`."""
+        self.text += piece
+        self.completion_tokens = n
+        if ended: self.finish = ended
+        cut = min((self.text.index(s) for s in self.stops if s in self.text), default=None)
+        if cut is not None:
+            self.text, self.finish = self.text[:cut], "stop"
+        if self.on_text is not None and len(self.text) > self.sent:
+            self.on_text(self.text[self.sent:]); self.sent = len(self.text)
+        return cut is not None
+
+
+def finish_chat(req, reply, prompt_tokens, cached, t, model_name="d1a"):
+    """The OpenAI response body of a finished Reply, and its log line."""
+    content, calls = tool_calls_of(reply.text) if req.tools else (reply.text, [])
+    # a reply cut off by max_tokens before any text is the client's limit, not an empty answer: logging it as one hid the
+    # real ones among smoke tests that cut a tool call short on purpose (#314)
+    empty = "" if content.strip() or calls else (", cut off by max_tokens before any text" if reply.finish == "length"
+                                                 else f", empty answer after {last_roles(req.messages)}")
+    log.info("chat: %d prompt tokens (%d cached), %d completion tokens, %.1f s%s%s", prompt_tokens, cached, reply.completion_tokens,
+             time.time() - t, ", tools" if req.tools else "", empty)
+    message = {"role": "assistant", "content": content.strip() or (None if calls else "")}
+    if req.tools is not None:
+        message["tool_calls"] = calls   # always a list when tools were sent: mem0's graph memory indexes it unconditionally
+    return {"id": f"chatcmpl-{uuid.uuid4().hex}", "object": "chat.completion", "created": int(t), "model": req.model or model_name,
+            "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else reply.finish}],
+            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": reply.completion_tokens,
+                      "total_tokens": prompt_tokens + reply.completion_tokens, "prompt_tokens_details": {"cached_tokens": cached}}}
+
+
 def generate_chat(model, tok, req, model_dir=None, model_name="d1a", on_text=None, between=None, cache=None, context=None):
     """One chat completion with the adapter off. Run on the model thread (Server.run_task). on_text, if given, receives
     each new piece of the answer as it is generated (streaming), never text past a stop string. between, if given, is
@@ -373,50 +433,23 @@ def generate_chat(model, tok, req, model_dir=None, model_name="d1a", on_text=Non
     (Server.between_tokens: the decisions waiting meanwhile, #289, #290). cache, a PromptCache, holds adapter-off caches
     only: never pass it one a decision wrote. context: the longest prompt plus completion allowed (context_length), the
     model's own when not given; a longer request raises ContextTooLong before any prefill. -> the OpenAI response body."""
-    messages = chat_messages(req)
-    prompt = tok.apply_chat_template(messages, tools=req.tools or None, tokenize=False, add_generation_prompt=True)
-    prompt_tokens = check_context(tok, req, context or context_length(model_dir), prompt)   # before any prefill
-    n_system = next((i for i, m in enumerate(messages) if m.get("role") != "system"), len(messages))
-    system = tok.apply_chat_template(messages[:n_system], tools=req.tools or None, tokenize=False) if 0 < n_system < len(messages) else None
-    system = system if system and prompt.startswith(system) else None   # a template that renders it differently alone: no mark
-    limit = completion_limit(req)
+    p = prepare_chat(tok, req, model_dir, context)
     if getattr(model, "backend", None) == "torch":   # PyTorch: no mlx-lm, no prompt cache
-        steps = lambda stats: pieces_torch(model, tok, prompt, limit, req.temperature, req.top_p, eos_ids(tok, model_dir), between)
+        steps = lambda stats: pieces_torch(model, tok, p.prompt, p.limit, req.temperature, req.top_p, eos_ids(tok, model_dir), between)
     else:
         from mlx_lm.sample_utils import make_sampler
         from mlx_lm.tokenizer_utils import TokenizerWrapper
         sampler = make_sampler(temp=req.temperature, top_p=req.top_p if req.top_p < 1.0 else 0.0)
         wrapper = TokenizerWrapper(tok, eos_token_ids=eos_ids(tok, model_dir))
-        steps = lambda stats: pieces(model.lm, wrapper, prompt, limit, sampler, between, cache, stats, system)
-    stops = [s for s in ([req.stop] if isinstance(req.stop, str) else req.stop or []) if s]
-    t, text, sent, finish, completion_tokens, stats = time.time(), "", 0, "length", 0, {"cached": 0}
+        steps = lambda stats: pieces(model.lm, wrapper, p.prompt, p.limit, sampler, between, cache, stats, p.system)
+    t, reply, stats = time.time(), Reply(req, on_text), {"cached": 0}
     with model.adapter(False):
-        for piece, completion_tokens, ended in steps(stats):
-            text += piece
-            if ended: finish = ended
-            cut = min((text.index(s) for s in stops if s in text), default=None)
-            if cut is not None:
-                text, finish = text[:cut], "stop"
-            if on_text is not None and len(text) > sent:
-                on_text(text[sent:]); sent = len(text)
-            if cut is not None:
+        for piece, n, ended in steps(stats):
+            if reply.feed(piece, n, ended):
                 break
             if between is not None:
                 between()
-    content, calls = tool_calls_of(text) if req.tools else (text, [])
-    # a reply cut off by max_tokens before any text is the client's limit, not an empty answer: logging it as one hid the
-    # real ones among smoke tests that cut a tool call short on purpose (#314)
-    empty = "" if content.strip() or calls else (", cut off by max_tokens before any text" if finish == "length"
-                                                 else f", empty answer after {last_roles(req.messages)}")
-    log.info("chat: %d prompt tokens (%d cached), %d completion tokens, %.1f s%s%s", prompt_tokens, stats["cached"], completion_tokens,
-             time.time() - t, ", tools" if req.tools else "", empty)
-    message = {"role": "assistant", "content": content.strip() or (None if calls else "")}
-    if req.tools is not None:
-        message["tool_calls"] = calls   # always a list when tools were sent: mem0's graph memory indexes it unconditionally
-    return {"id": f"chatcmpl-{uuid.uuid4().hex}", "object": "chat.completion", "created": int(t), "model": req.model or model_name,
-            "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else finish}],
-            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens,
-                      "prompt_tokens_details": {"cached_tokens": stats["cached"]}}}
+    return finish_chat(req, reply, p.prompt_tokens, stats["cached"], t, model_name)
 
 
 def chunk(body_id, created, model, delta, finish=None):
