@@ -1,0 +1,417 @@
+{
+ "eos": {
+  "body": {
+   "object": "chat.completion",
+   "model": "d1a-chat",
+   "choices": [
+    {
+     "index": 0,
+     "message": {
+      "role": "assistant",
+      "content": "Hello world"
+     },
+     "finish_reason": "stop"
+    }
+   ],
+   "usage": {
+    "prompt_tokens": 8,
+    "completion_tokens": 3,
+    "total_tokens": 11,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   }
+  },
+  "events": [
+   [
+    "adapter",
+    false
+   ],
+   [
+    "prefill",
+    28,
+    1024,
+    1.0,
+    1.0,
+    [
+     1
+    ]
+   ],
+   [
+    "between"
+   ],
+   [
+    "text",
+    "Hello"
+   ],
+   [
+    "between"
+   ],
+   [
+    "text",
+    " world"
+   ],
+   [
+    "between"
+   ],
+   [
+    "between"
+   ],
+   [
+    "adapter_end",
+    false
+   ]
+  ],
+  "log": [
+   "chat: 8 prompt tokens (0 cached), 3 completion tokens, <t> s"
+  ]
+ },
+ "limit": {
+  "body": {
+   "object": "chat.completion",
+   "model": "d1a-chat",
+   "choices": [
+    {
+     "index": 0,
+     "message": {
+      "role": "assistant",
+      "content": "one two three"
+     },
+     "finish_reason": "length"
+    }
+   ],
+   "usage": {
+    "prompt_tokens": 8,
+    "completion_tokens": 3,
+    "total_tokens": 11,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   }
+  },
+  "events": [
+   [
+    "adapter",
+    false
+   ],
+   [
+    "prefill",
+    28,
+    3,
+    1.0,
+    1.0,
+    [
+     1
+    ]
+   ],
+   [
+    "between"
+   ],
+   [
+    "text",
+    "one"
+   ],
+   [
+    "between"
+   ],
+   [
+    "text",
+    " two"
+   ],
+   [
+    "between"
+   ],
+   [
+    "text",
+    " three"
+   ],
+   [
+    "between"
+   ],
+   [
+    "adapter_end",
+    false
+   ]
+  ],
+  "log": [
+   "chat: 8 prompt tokens (0 cached), 3 completion tokens, <t> s"
+  ]
+ },
+ "stop_string": {
+  "body": {
+   "object": "chat.completion",
+   "model": "d1a-chat",
+   "choices": [
+    {
+     "index": 0,
+     "message": {
+      "role": "assistant",
+      "content": "abcd"
+     },
+     "finish_reason": "stop"
+    }
+   ],
+   "usage": {
+    "prompt_tokens": 8,
+    "completion_tokens": 3,
+    "total_tokens": 11,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   }
+  },
+  "events": [
+   [
+    "adapter",
+    false
+   ],
+   [
+    "prefill",
+    28,
+    1024,
+    1.0,
+    1.0,
+    [
+     1
+    ]
+   ],
+   [
+    "between"
+   ],
+   [
+    "text",
+    "abc"
+   ],
+   [
+    "between"
+   ],
+   [
+    "text",
+    "dEN"
+   ],
+   [
+    "between"
+   ],
+   [
+    "adapter_end",
+    false
+   ]
+  ],
+  "log": [
+   "chat: 8 prompt tokens (0 cached), 3 completion tokens, <t> s"
+  ]
+ },
+ "tools": {
+  "body": {
+   "object": "chat.completion",
+   "model": "d1a-chat",
+   "choices": [
+    {
+     "index": 0,
+     "message": {
+      "role": "assistant",
+      "content": "Let me check",
+      "tool_calls": [
+       {
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Tokyo\"}"
+        }
+       }
+      ]
+     },
+     "finish_reason": "tool_calls"
+    }
+   ],
+   "usage": {
+    "prompt_tokens": 9,
+    "completion_tokens": 4,
+    "total_tokens": 13,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   }
+  },
+  "events": [
+   [
+    "adapter",
+    false
+   ],
+   [
+    "prefill",
+    34,
+    1024,
+    1.0,
+    1.0,
+    [
+     1
+    ]
+   ],
+   [
+    "between"
+   ],
+   [
+    "text",
+    "Let me "
+   ],
+   [
+    "between"
+   ],
+   [
+    "text",
+    "check<"
+   ],
+   [
+    "between"
+   ],
+   [
+    "text",
+    "|tool_call>call:get_weather{city:<|\"|>Tokyo<|\"|>}<tool_call|>"
+   ],
+   [
+    "between"
+   ],
+   [
+    "between"
+   ],
+   [
+    "adapter_end",
+    false
+   ]
+  ],
+  "log": [
+   "chat: 9 prompt tokens (0 cached), 4 completion tokens, <t> s, tools"
+  ]
+ },
+ "empty": {
+  "body": {
+   "object": "chat.completion",
+   "model": "d1a-chat",
+   "choices": [
+    {
+     "index": 0,
+     "message": {
+      "role": "assistant",
+      "content": ""
+     },
+     "finish_reason": "length"
+    }
+   ],
+   "usage": {
+    "prompt_tokens": 8,
+    "completion_tokens": 2,
+    "total_tokens": 10,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   }
+  },
+  "events": [
+   [
+    "adapter",
+    false
+   ],
+   [
+    "prefill",
+    28,
+    2,
+    1.0,
+    1.0,
+    [
+     1
+    ]
+   ],
+   [
+    "between"
+   ],
+   [
+    "between"
+   ],
+   [
+    "between"
+   ],
+   [
+    "adapter_end",
+    false
+   ]
+  ],
+  "log": [
+   "chat: 8 prompt tokens (0 cached), 2 completion tokens, <t> s, cut off by max_tokens before any text"
+  ]
+ },
+ "unicode": {
+  "body": {
+   "object": "chat.completion",
+   "model": "d1a-chat",
+   "choices": [
+    {
+     "index": 0,
+     "message": {
+      "role": "assistant",
+      "content": "日本語の答え"
+     },
+     "finish_reason": "stop"
+    }
+   ],
+   "usage": {
+    "prompt_tokens": 8,
+    "completion_tokens": 4,
+    "total_tokens": 12,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   }
+  },
+  "events": [
+   [
+    "adapter",
+    false
+   ],
+   [
+    "prefill",
+    28,
+    1024,
+    1.0,
+    1.0,
+    [
+     1
+    ]
+   ],
+   [
+    "between"
+   ],
+   [
+    "text",
+    "日本"
+   ],
+   [
+    "between"
+   ],
+   [
+    "text",
+    "語の"
+   ],
+   [
+    "between"
+   ],
+   [
+    "text",
+    "答え"
+   ],
+   [
+    "between"
+   ],
+   [
+    "between"
+   ],
+   [
+    "adapter_end",
+    false
+   ]
+  ],
+  "log": [
+   "chat: 8 prompt tokens (0 cached), 4 completion tokens, <t> s"
+  ]
+ }
+}
