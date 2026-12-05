@@ -93,6 +93,7 @@ class Batcher:
         self.model, self.max_chats, self.max_tokens = model, max_chats, max_tokens
         self.waiting, self.lock = deque(), threading.Lock()
         self.prefilling, self.active, self.past, self.lens, self.total = None, [], None, [], 0
+        self.trace = None   # tests: trace(job, logits) for every row's every step
 
     def submit(self, job):
         with self.lock:
@@ -153,6 +154,9 @@ class Batcher:
     def _step(self):
         lm, rows = self.model.lm, self.active
         logits = [oc.next_logits(lm, j.h) for j in rows]
+        if self.trace is not None:
+            for j, z in zip(rows, logits):
+                self.trace(j, z)
         toks, done = [], []
         for j, z in zip(rows, logits):
             t = oc.sample(z, j.req.temperature, j.req.top_p)
