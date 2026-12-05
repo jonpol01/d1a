@@ -194,7 +194,8 @@ r = client.chat.completions.create(model="d1a-chat", messages=[{"role": "user", 
   which lists `d1a-chat` and the embedder beside the decision model, also while an idle server has unloaded the
   model (`--idle-unload`).
 - **Any model id is answered**, so an app configured for another model (an LM Studio id, say) needs only the URL.
-- **Streaming** sends the answer token by token; with `tools` it comes as one chunk, once the tool calls are parsed.
+- **Streaming** sends the answer token by token. With `tools`, the text before the first tool call streams the same
+  way, and the tool calls follow in one chunk once the answer is whole.
 - **Agent loops:** send the assistant's tool calls back as OpenAI gives them (`arguments` as a JSON string), followed
   by `tool` messages with the results. Each step reuses the earlier prompt's cache. Measured with D1A-E4B-it on an M1
   Max: 3 tool calls and a summary in 4 steps, 4.1 s cold, then 0.6–1.8 s a step. Arguments that are not a JSON object
@@ -243,6 +244,9 @@ it, can send work to the targets. The server says so at startup. Two settings re
 - `"client_key_file": "<secret file>"` at the top of the file: only a chat that sends `Authorization: Bearer <that key>`
   is routed. Any other chat is answered by D1A exactly as without routes, with no route header.
 - `D1A_API_KEY`: the server then refuses every request without it, and routes every chat it accepts.
+
+A client that wants D1A's own answer, never another model's (a chat app of its own), sends the request header
+`x-d1a-route: none`. Its chat is answered by D1A with no pass run, and the answer carries `x-d1a-route: none`.
 
 **Setup**
 - Either route may be left out.

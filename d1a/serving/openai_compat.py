@@ -10,7 +10,8 @@ llama.cpp (D1A_EMBED_GGUF), the engine and file LM Studio served them with, so v
 
     POST /v1/chat/completions   messages, max_tokens / max_completion_tokens, temperature, top_p, stop, tools,
                                 tool_choice, response_format (no constrained decoding: the model is asked in the prompt),
-                                stream (token by token; with tools, one chunk once the tool calls are parsed, then [DONE]);
+                                stream (token by token; with tools, the text before the first tool call token by token,
+                                then the tool calls once the answer is whole, then [DONE]);
                                 a tool call cut off by max_tokens is dropped (finish_reason "length", #278);
                                 usage.prompt_tokens_details.cached_tokens: the prompt tokens taken from the prompt cache
     POST /v1/embeddings         input (a string or a list of strings), model, encoding_format ("float" or "base64");
@@ -201,6 +202,37 @@ def tool_calls_of(text):
             continue
     return head, [{"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
                    "function": {"name": c["name"], "arguments": json.dumps(c["arguments"], ensure_ascii=False)}} for c in calls]
+
+
+class TextBeforeCalls:
+    """With tools sent, the text of a streamed answer: each piece as soon as it cannot be the start of a <|tool_call>
+    marker, and nothing from the first marker on, where tool_calls_of reads the calls once the answer is whole. What it
+    lets through is tool_calls_of's text before the first call, so a streamed answer says what an unstreamed one does."""
+
+    def __init__(self):
+        from d1a.serving import gemma4_tools as gemma4
+        self.marker, self.text, self.sent, self.calling = gemma4.tool_call_start, "", 0, False
+
+    def __call__(self, piece):
+        """-> the text that can be sent now ("" for none)."""
+        if self.calling:
+            return ""
+        self.text += piece
+        end = self.text.find(self.marker, self.sent)
+        if end >= 0:
+            self.calling = True
+        else:   # hold back the longest ending that could still grow into the marker
+            rest = self.text[self.sent:]
+            end = len(self.text) - next((n for n in range(min(len(rest), len(self.marker) - 1), 0, -1) if self.marker.startswith(rest[-n:])), 0)
+        out, self.sent = self.text[self.sent:end], end
+        return out
+
+    def rest(self):
+        """-> the text held back at the end of an answer that called no tool."""
+        if self.calling:
+            return ""
+        out, self.sent = self.text[self.sent:], len(self.text)
+        return out
 
 
 class PromptCache:
@@ -395,8 +427,8 @@ def chunk(body_id, created, model, delta, finish=None):
 
 def stream_chunks(body):
     """A finished completion as an OpenAI stream: one chunk with the whole message, one with the finish reason, [DONE].
-    Used when `tools` are sent: tool calls can only be parsed from the whole answer (serve streams other chats token by
-    token through generate_chat's on_text)."""
+    Used for answers that arrive whole (d1a.serving.routes); serve streams its own chats token by token through
+    generate_chat's on_text."""
     choice = body["choices"][0]
     delta = {k: v for k, v in choice["message"].items() if v is not None}
     if "tool_calls" in delta:
