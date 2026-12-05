@@ -83,7 +83,7 @@ def run_case(name, monkeypatch, caplog):
 def test_generate_chat_is_pinned(name, monkeypatch, caplog):
     got = json.loads(json.dumps(run_case(name, monkeypatch, caplog)))
     if os.environ.get("D1A_WRITE_GOLDEN") == "1":
-        golden = json.loads(GOLDEN.read_text()) if GOLDEN.exists() else {}
+        golden = json.loads(GOLDEN.read_text(encoding="utf-8")) if GOLDEN.exists() else {}
         golden[name] = got
-        GOLDEN.write_text(json.dumps(golden, ensure_ascii=False, indent=1) + "\n")
-    assert got == json.loads(GOLDEN.read_text())[name]
+        GOLDEN.write_text(json.dumps(golden, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    assert got == json.loads(GOLDEN.read_text(encoding="utf-8"))[name]

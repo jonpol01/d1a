@@ -157,6 +157,17 @@ chat UIs) can use D1A instead of a separate chat server (#274).
 - **What changes:** chat runs with the adapter off, on the server's model thread between decision requests. A decision
   that arrives during a chat is answered between two of the chat's tokens (or, while a long prompt is being read, between two chunks of it), with the adapter on for it and off again
   after, so it waits about one token rather than the whole answer, and the chat's answer is the same as without it.
+- **Several chats at once (PyTorch):** by default chats run one at a time, so a second chat waits for the whole first
+  answer. `D1A_CHAT_BATCH=<n>` decodes up to n chats together (#444): each step advances every active chat in one pass,
+  a new chat's prompt is read in 2,048-token chunks between steps, and decisions are still answered between steps.
+  - A chat that never shares a step with another is decoded exactly as with one chat at a time.
+  - Chats that share steps may word their answers slightly differently from the same chat alone (the padded batch
+    rounds differently in bf16, as in any batching server).
+  - A streaming client that disconnects ends its own chat at the next step; the others carry on.
+  - `D1A_CHAT_BATCH_TOKENS` caps the prompt plus `max_tokens` of the chats decoded together; a chat over it waits.
+  - MLX keeps one chat at a time. Tested on the committed tiny model (`tests/test_chat_batch.py`,
+    `tests/test_chat_batch_server.py`); the speed on real weights is measured per host before it is turned on
+    (see [docs/FEATURE_TESTS.md](FEATURE_TESTS.md)).
 
 **1. Build a chat-capable folder** from the published adapter (Apple Silicon; downloads the -it base, ~10 GB for E2B,
 ~16 GB for E4B; for E4B-it use `--run JohnP1/d1a-e4b-it@v0.6`):
