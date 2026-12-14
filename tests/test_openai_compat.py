@@ -168,6 +168,75 @@ def test_the_streamed_text_is_exactly_the_text_before_the_first_tool_call(answer
         assert sent == openai_compat.tool_calls_of(answer)[0], size
 
 
+THINKING = "<|channel>thought\nThe scan needs the diff first.<channel|>"
+CALL = '<|tool_call>call:scan{path:<|"|>src<|"|>}<tool_call|>'
+
+
+class ChatTok:
+    """The tokenizer calls generate_chat makes on the PyTorch path, without a tokenizer."""
+    bos_token, eos_token_id, unk_token_id = None, None, None
+    def apply_chat_template(self, messages, tools=None, tokenize=False, add_generation_prompt=False): return "prompt"
+    def __call__(self, text, add_special_tokens=False): return {"input_ids": [0] * len(text)}
+    def convert_tokens_to_ids(self, token): return None
+
+
+@pytest.mark.parametrize("tools", [None, [{"type": "function", "function": {"name": "scan", "parameters": {"type": "object"}}}]])
+def test_gemma_thinking_never_reaches_the_answer(monkeypatch, tools):
+    """An agent's 16k-token tool chat got Gemma 4's raw thought channel (<|channel>thought ... <channel|>) in its answer,
+    and the end user read it. The thinking goes to reasoning_content; a call written inside it is not a call."""
+    model = SimpleNamespace(backend="torch", adapter=lambda on: contextmanager(lambda: (yield))())
+    monkeypatch.setattr(openai_compat, "eos_ids", lambda tok, model_dir: set())
+    def ask(*pieces):
+        monkeypatch.setattr(openai_compat, "pieces_torch", lambda *a, **k: iter([(p, i + 1, None) for i, p in enumerate(pieces)] + [("", len(pieces), "stop")]))
+        req = openai_compat.ChatRequest(messages=[{"role": "user", "content": "scan it"}], tools=tools)
+        return openai_compat.generate_chat(model, ChatTok(), req, context=100_000)["choices"][0]["message"]
+    message = ask("<|chan", "nel>thought\nThe scan needs ", "the diff first.<channel|>", "Two findings.")
+    assert message["content"] == "Two findings." and message["reasoning_content"] == "The scan needs the diff first."
+    message = ask(THINKING.replace("first.", "first. " + CALL), "No call was made.")   # a call inside the thinking
+    assert message["content"] == "No call was made." and message.get("tool_calls", []) == []
+    assert "<|channel>" not in str(ask("Partial answer then <|channel>thought\ncut off by max_tokens"))
+    if tools:
+        message = ask(THINKING, CALL)
+        assert message["content"] is None and [c["function"]["name"] for c in message["tool_calls"]] == ["scan"]
+    assert "reasoning_content" not in ask("A plain answer.")
+
+
+def test_a_streamed_answer_never_streams_the_thinking(monkeypatch):
+    """The thought channel streamed token by token as the answer's text; it now stays out of the content deltas and comes
+    once as reasoning_content, before the tool calls."""
+    call = {"id": "call_1", "type": "function", "function": {"name": "scan", "arguments": '{"path": "src"}'}}
+    def fake_generate(model, tok, req, model_dir=None, model_name="d1a", on_text=None, between=None, cache=None, context=None):
+        for piece in ("<|channel>thou", "ght\nThe scan needs the diff first.<chan", "nel|>Scanning <", "|tool_call>call:scan{}<tool_call|>"): on_text(piece)
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "Scanning",
+                                                                         "reasoning_content": "The scan needs the diff first.", "tool_calls": [call]}}]}
+    monkeypatch.setattr(serve, "server_async", held(SimpleNamespace(loras=["one"])))
+    monkeypatch.setattr(openai_compat, "generate_chat", fake_generate)
+    tools = [{"type": "function", "function": {"name": "scan", "parameters": {"type": "object"}}}]
+    with TestClient(serve.app) as client:
+        r = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "scan"}], "tools": tools, "stream": True})
+    deltas = [json.loads(e)["choices"][0]["delta"] for e in (line.removeprefix("data: ") for line in r.text.splitlines() if line.startswith("data: ")) if e != "[DONE]"]
+    assert "".join(d.get("content", "") for d in deltas) == "Scanning "
+    assert deltas[-3:] == [{"reasoning_content": "The scan needs the diff first."}, {"tool_calls": [call | {"index": 0}]}, {}]
+
+
+@pytest.mark.parametrize("answer", ["plain, 1 < 2 and <|chan without the rest", THINKING + "The answer.", "Before. " + THINKING + "After.",
+                                    THINKING + CALL, "<|channel>thought\ncut off", "a stray <channel|> marker", THINKING + THINKING + "x"])
+def test_the_streamed_text_is_the_answer_without_the_thinking(answer):
+    """However the answer is split into pieces, what streams is what an unstreamed answer gives as its content: none of
+    the thinking or its markers, nothing held back, and with tools the text before the first call."""
+    for size in (1, 2, 5, len(answer)):
+        for tools in (False, True):
+            thought, calls = openai_compat.TextWithoutThought(), openai_compat.TextBeforeCalls() if tools else None
+            sent = ""
+            for i in range(0, len(answer), size):
+                piece = thought(answer[i:i + size])
+                sent += calls(piece) if calls else piece
+            rest = thought.rest()
+            sent += (calls(rest) + calls.rest()) if calls else rest
+            text = openai_compat.thought_of(answer)[1]
+            assert sent == (openai_compat.tool_calls_of(text)[0] if tools else text), (size, tools)
+
+
 def test_the_server_prints_each_chats_log_line(capsys, monkeypatch):
     """The chat's log line (prompt tokens, cached tokens, time) reaches the server's output, where the serving Mac's
     LaunchAgent log keeps it; without a handler Python dropped it."""
