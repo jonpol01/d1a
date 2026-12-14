@@ -323,6 +323,12 @@ everything but small ones (greetings, simple facts, short rewrites). Then:
   capacity.
 - When D1A answers in the large model's place, a `max_tokens` past D1A's own limit (8192) is cut to it, so D1A answers
   rather than refusing the request.
+- A target served without tool calling (a vLLM server started without `--enable-auto-tool-choice`, which answers HTTP 400
+  to any request carrying `tools`) takes `"tools": false` in its `target`. A chat with `tools` (an agent's turn) is then
+  answered by D1A with no tier pass run, as a chat the large model could not take: `x-d1a-route: none`, a `max_tokens`
+  past 8192 cut to it, D1A's own context limit in force (a longer prompt gets 400 `context_length_exceeded`). Chats
+  without `tools` still go to the target. The default, `true`, forwards chats with `tools` too, and `GET /v1/models`
+  shows `"tools": false` on the route when it is set.
 - `timeout_s` bounds each read from the target, not the whole answer. An unstreamed answer sends nothing until it is
   done, so there it bounds the whole answer: the default for the large route is 900 s (the review route's stays 300 s),
   enough for about 4,500 tokens at 5 tokens a second.
