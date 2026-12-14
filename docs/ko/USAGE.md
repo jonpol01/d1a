@@ -208,6 +208,10 @@ r = client.chat.completions.create(model="d1a-chat", messages=[{"role": "user", 
   호출처럼 보이는 텍스트(답 안이나 호출 자체의 인수 안)는 도구 호출로 반환하지 않습니다.
 - **`max_tokens`로 잘린 도구 호출**은 버려집니다. 답에는 그 앞의 텍스트만 남고 도구 호출은 없으며
   `finish_reason`은 `"length"`이므로, 더 큰 `max_tokens`로 다시 시도하십시오.
+- **생각은 답에 넣지 않습니다.** Gemma 4는 생각을 꺼 두어도 생각 채널(`<|channel>thought ... <channel|>`)을 쓰는 일이
+  있습니다(도구가 있는 16k 토큰 에이전트 프롬프트에서 확인). 그 텍스트는 `content`가 아니라 `reasoning_content`로
+  돌려줍니다. 스트림에서는 마지막에, 도구 호출보다 먼저 `reasoning_content` 청크 하나로 보냅니다. 생각 안에 쓰인 도구 호출은
+  호출로 치지 않습니다. 어시스턴트 턴에 `reasoning_content`를 붙여 다시 보내도 괜찮습니다: 채팅 템플릿이 그것을 읽습니다.
 - **mem0:** OpenAI LLM과 임베더의 base URL을 이 서버로 설정합니다. D1A-E2B-it로 측정한 결과: 사실이 추출되고, 그래프 관계가
   저장되며, 검색으로 찾아집니다. M1 Max에서 추가(add) 한 번에 약 11 s가 걸립니다. 질문에 대한 그래프 검색은 엔티티를 찾지 못합니다. 2B
   모델이 추출 도구를 호출하는 대신 질문에 답해 버리기 때문이며, LM Studio에서도 그랬습니다.

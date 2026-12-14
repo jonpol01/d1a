@@ -213,6 +213,11 @@ r = client.chat.completions.create(model="d1a-chat", messages=[{"role": "user", 
   elsewhere that looks like a call, in the answer or inside a call's own argument, is never returned as a tool call.
 - **A tool call cut off by `max_tokens`** is dropped: the answer keeps the text before it, with no tool call and
   `finish_reason` `"length"`, so retry with a larger `max_tokens`.
+- **Thinking stays out of the answer.** Gemma 4 sometimes writes its thought channel (`<|channel>thought ... <channel|>`)
+  even though thinking is off (seen on a 16k-token agent prompt with tools). That text is returned as `reasoning_content`, never as
+  `content`. A stream sends it as one `reasoning_content` chunk at the end, before any tool calls. A tool call written
+  inside the thinking is not a call. Sending `reasoning_content` back with an assistant turn is fine: the chat template
+  reads it.
 - **mem0:** set the OpenAI LLM and embedder base URL to the server. Measured with D1A-E2B-it: facts extracted, graph relations
   stored, search finds them; an add takes about 11 s on an M1 Max. Its graph search on questions finds no entities: the 2B
   model answers the question instead of calling the extraction tool, as it did under LM Studio.

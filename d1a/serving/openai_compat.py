@@ -181,6 +181,66 @@ def eos_ids(tok, model_dir):
     return ids
 
 
+THOUGHT_OPEN, THOUGHT_CLOSE = "<|channel>", "<channel|>"   # Gemma 4's thought channel: <|channel>thought\n...<channel|>
+
+
+def thought_of(text):
+    """Gemma 4's thought channel split from an answer -> (the thinking, the answer without it). With thinking off the model
+    still writes <|channel>thought ... <channel|> before an answer now and then (an agent's 16k-token tool chat), and it
+    went out as the answer's text. Split as the chat template's strip_thinking drops it from past turns: a channel cut
+    off unclosed (max_tokens) is thinking to the end, and a stray closing marker goes."""
+    if THOUGHT_OPEN not in text and THOUGHT_CLOSE not in text:
+        return "", text
+    answer, thinking = [], []
+    for part in text.split(THOUGHT_CLOSE):
+        head, opened, thought = part.partition(THOUGHT_OPEN)
+        answer.append(head)
+        if opened and (thought := thought.removeprefix("thought").strip()):
+            thinking.append(thought)
+    return "\n\n".join(thinking), "".join(answer)
+
+
+class TextWithoutThought:
+    """A streamed answer's text without Gemma 4's thought channel: each piece as soon as it cannot be the start of a
+    marker, nothing from <|channel> to <channel|>. What it lets through is thought_of's answer, so a streamed answer says
+    what an unstreamed one does."""
+
+    def __init__(self):
+        self.text, self.sent, self.inside = "", 0, False
+
+    def __call__(self, piece):
+        """-> the text that can be sent now ("" for none)."""
+        self.text += piece
+        out = ""
+        while True:
+            if self.inside:
+                at = self.text.find(THOUGHT_CLOSE, self.sent)
+                if at < 0:   # thinking: send nothing, keep only what could still grow into the closing marker
+                    self.sent = max(self.sent, len(self.text) - len(THOUGHT_CLOSE) + 1)
+                    return out
+                self.sent, self.inside = at + len(THOUGHT_CLOSE), False
+                continue
+            found = [(i, m) for m in (THOUGHT_OPEN, THOUGHT_CLOSE) if (i := self.text.find(m, self.sent)) >= 0]
+            if not found:
+                break
+            at, marker = min(found)
+            out += self.text[self.sent:at]
+            self.sent, self.inside = at + len(marker), marker == THOUGHT_OPEN
+        rest = self.text[self.sent:]   # hold back the longest ending that could still grow into a marker
+        hold = next((n for n in range(min(len(rest), len(THOUGHT_OPEN) - 1), 0, -1)
+                     if THOUGHT_OPEN.startswith(rest[-n:]) or THOUGHT_CLOSE.startswith(rest[-n:])), 0)
+        end = len(self.text) - hold
+        out, self.sent = out + self.text[self.sent:end], end
+        return out
+
+    def rest(self):
+        """-> the text held back at the end of the answer."""
+        if self.inside:
+            return ""
+        out, self.sent = self.text[self.sent:], len(self.text)
+        return out
+
+
 def tool_calls_of(text):
     """Gemma 4's <|tool_call>call:name{args}<tool_call|> blocks -> (the text before the first one, OpenAI tool_calls). A call
     counts only where it starts right after a <|tool_call> marker, one per marker, as the chat template writes them: text
@@ -403,6 +463,7 @@ def generate_chat(model, tok, req, model_dir=None, model_name="d1a", on_text=Non
                 break
             if between is not None:
                 between()
+    thinking, text = thought_of(text)   # before the calls: a call written inside the thinking is not one
     content, calls = tool_calls_of(text) if req.tools else (text, [])
     # a reply cut off by max_tokens before any text is the client's limit, not an empty answer: logging it as one hid the
     # real ones among smoke tests that cut a tool call short on purpose (#314)
@@ -411,6 +472,8 @@ def generate_chat(model, tok, req, model_dir=None, model_name="d1a", on_text=Non
     log.info("chat: %d prompt tokens (%d cached), %d completion tokens, %.1f s%s%s", prompt_tokens, stats["cached"], completion_tokens,
              time.time() - t, ", tools" if req.tools else "", empty)
     message = {"role": "assistant", "content": content.strip() or (None if calls else "")}
+    if thinking:
+        message["reasoning_content"] = thinking   # where OpenAI-format clients look for it; the template reads it back
     if req.tools is not None:
         message["tool_calls"] = calls   # always a list when tools were sent: mem0's graph memory indexes it unconditionally
     return {"id": f"chatcmpl-{uuid.uuid4().hex}", "object": "chat.completion", "created": int(t), "model": req.model or model_name,

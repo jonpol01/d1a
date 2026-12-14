@@ -674,17 +674,24 @@ async def chat_stream(req):
         future = s.run_task(lambda model, tok: openai_compat.generate_chat(model, tok, req, model_dir, CHAT_NAME, on_text=pieces.put, between=s.between_tokens, cache=chat_cache(s), context=context))
         future.add_done_callback(lambda _: pieces.put(done))
         body_id, created, name = f"chatcmpl-{uuid.uuid4().hex}", int(time.time()), req.model or CHAT_NAME
+        answer = openai_compat.TextWithoutThought()   # Gemma 4's thinking never streams as the answer
         text = openai_compat.TextBeforeCalls() if req.tools else None
         yield openai_compat.chunk(body_id, created, name, {"role": "assistant", "content": ""})
         while (piece := await asyncio.to_thread(pieces.get)) is not done:
+            piece = answer(piece)
             if text is not None:
                 piece = text(piece)
             if piece:
                 yield openai_compat.chunk(body_id, created, name, {"content": piece})
         choice = future.result()["choices"][0]
+        rest = answer.rest()
         if text is not None:
-            if rest := text.rest():
-                yield openai_compat.chunk(body_id, created, name, {"content": rest})
+            rest = text(rest) + text.rest()
+        if rest:
+            yield openai_compat.chunk(body_id, created, name, {"content": rest})
+        if thinking := choice["message"].get("reasoning_content"):
+            yield openai_compat.chunk(body_id, created, name, {"reasoning_content": thinking})
+        if text is not None:
             if calls := choice["message"].get("tool_calls"):
                 yield openai_compat.chunk(body_id, created, name, {"tool_calls": [{**c, "index": i} for i, c in enumerate(calls)]})
         yield openai_compat.chunk(body_id, created, name, {}, choice["finish_reason"])
