@@ -8,7 +8,7 @@ D1A_ROUTES names a JSON file. Target URLs and keys come from that file only, nev
      "routes": [
       {"name": "review", "target": {"kind": "review", "url": "http://127.0.0.1:<port>/v1/review", "key_file": "<secret file>", "timeout_s": 300},
        "repos": ["<owner>/*", "<owner>/<repo>"], "is_review_min_p": 0.8, "max_in_flight": 1},
-      {"name": "large", "target": {"kind": "openai", "url": "http://127.0.0.1:<port>/v1/chat/completions", "model": "<name>", "key_file": "<secret file>", "timeout_s": 900},
+      {"name": "large", "target": {"kind": "openai", "url": "http://127.0.0.1:<port>/v1/chat/completions", "model": "<name>", "key_file": "<secret file>", "timeout_s": 900, "tools": true},
        "max_in_flight": 2, "min_tier": "large"}]}
 
 Either route may be left out, and so may client_key_file. Without it every caller of the chat endpoint is routed: anyone
@@ -39,6 +39,9 @@ meant for another model.
   At most max_in_flight (2) chats are forwarded at once. Another waits for a free slot, first come first served, up to
   LARGE_WAIT_S, with at most max_in_flight waiting; a client that leaves gives up its place. Past that wait, or with the
   waiting places full, D1A answers, its reply starting with NOTE_LARGE_BUSY.
+  A target set with "tools": false (a model served without tool calling, which refuses a request carrying `tools`) never
+  gets a chat with `tools`: D1A answers it, with no tier pass run, as it answers a chat the large model could not take
+  (a max_tokens past D1A's own limit cut to it; D1A's context still applies). The default, true, forwards them.
 
 Every chat answered with routes on carries `x-d1a-route` (the route's name, or "none"), and a route that failed also
 `x-d1a-route-error` (ERRORS). GET /v1/models shows each route's state (Health): ready, busy (every slot taken) or offline
@@ -237,6 +240,7 @@ class Target:
     timeout_s: float
     model: str | None = None                           # openai: the model name sent to the target
     key: str | None = field(default=None, repr=False)   # never printed
+    tools: bool = True                                 # openai: false = never send it a chat with `tools`
 
 
 @dataclass(frozen=True)
@@ -271,7 +275,8 @@ class Routes:
 
     def card(self):
         """What GET /v1/models shows: no URL, no key, no error text."""
-        return [{"name": r.name, "kind": r.target.kind} | ({"repos": list(r.repos), "is_review_min_p": r.is_review_min_p} if r is self.review else {"model": r.target.model, "max_in_flight": r.max_in_flight, "min_tier": r.min_tier})
+        return [{"name": r.name, "kind": r.target.kind} | ({"repos": list(r.repos), "is_review_min_p": r.is_review_min_p} if r is self.review else {"model": r.target.model, "max_in_flight": r.max_in_flight, "min_tier": r.min_tier}
+                                                          | ({} if r.target.tools else {"tools": False}))
                 | r.status() for r in (self.review, self.large) if r is not None] + ([{"client_key": True}] if self.client_key else [])
 
 
@@ -304,14 +309,17 @@ def _target(t, where):
     kind = t.get("kind") if isinstance(t, dict) else None
     if kind not in ("review", "openai"):
         raise ValueError(f"D1A_ROUTES: {where}'s target kind must be \"review\" or \"openai\"")
-    _keys(t, f"{where}'s target", ("kind", "url") + (("model",) if kind == "openai" else ()), ("key_file", "timeout_s"))
+    _keys(t, f"{where}'s target", ("kind", "url") + (("model",) if kind == "openai" else ()), ("key_file", "timeout_s") + (("tools",) if kind == "openai" else ()))
     url = urlsplit(t["url"]) if isinstance(t["url"], str) else None
     if url is None or url.scheme not in ("http", "https") or not url.hostname or url.username is not None or url.password is not None:
         raise ValueError(f"D1A_ROUTES: {where}'s target url must be http(s)://host[:port]/path, without credentials")
     if kind == "openai" and (not isinstance(t["model"], str) or not t["model"]):
         raise ValueError(f"D1A_ROUTES: {where}'s target needs a model name")
+    if not isinstance(t.get("tools", True), bool):
+        raise ValueError(f"D1A_ROUTES: {where}'s target tools must be true or false")
     key = _key(t["key_file"], f"{where}'s key file") if t.get("key_file") is not None else None
-    return Target(kind, t["url"], _number(t.get("timeout_s"), f"{where}'s timeout_s", 0, 3600, 900 if kind == "openai" else 300), t.get("model"), key)
+    return Target(kind, t["url"], _number(t.get("timeout_s"), f"{where}'s timeout_s", 0, 3600, 900 if kind == "openai" else 300), t.get("model"), key,
+                  t.get("tools", True))
 
 
 def load(path):
@@ -525,7 +533,11 @@ class ChatRoutes:
         texts, user_last = turns if turns is not None else ([], False)
         last = texts[-1] if user_last else ""   # review: only a chat whose last message is the user's
         jobs = {"p": self.p_review(last)} if routes.review and last.strip() else {}
-        if routes.large:   # mid tool loop too, so an agent's task stays with the model it started on
+        large = routes.large
+        if large and not large.target.tools and isinstance(chat, dict) and chat.get("tools"):
+            large, why = None, "tools stay with D1A"   # the target refuses them: D1A answers, as for a chat the large model could not take
+            body = _within_d1a_limits(chat, body)
+        if large:   # mid tool loop too, so an agent's task stays with the model it started on
             jobs |= {f"tier{i}": self.tier(text) for i, text in enumerate(tier_texts(texts))}
         if jobs:
             try: got = dict(zip(jobs, await asyncio.gather(*jobs.values())))   # one model batch
@@ -536,9 +548,9 @@ class ChatRoutes:
             tiers = [v for k, v in got.items() if k != "p"]
             tier = max(tiers, key=TIERS.index, default=None)
             if "p" in got and (ask := review_request(last, got["p"], routes.review.is_review_min_p)): route = routes.review
-            elif tier is not None and TIERS.index(tier) >= TIERS.index(routes.large.min_tier): route = routes.large
+            elif tier is not None and TIERS.index(tier) >= TIERS.index(large.min_tier): route = large
             why = ", ".join(([f"p {got['p']:.2f}"] if "p" in got else []) + ([f"tiers {' '.join(tiers)}"] if tiers else [])
-                            + ([ask[0]] if ask else []) + ([] if user_last else ["tool turn"]))
+                            + ([ask[0]] if ask else []) + ([] if user_last else ["tool turn"]) + ([] if large or not routes.large else ["tools stay with D1A"]))
         if route is None:
             log.info("route none (%s)", why)
             return await self.app(scope, replay, _tagged(send, {"x-d1a-route": "none"}))

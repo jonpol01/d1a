@@ -432,6 +432,23 @@ def test_min_tier_sets_how_hard_a_chat_must_be_to_go_to_the_large_model(monkeypa
     assert (r.json() == LARGE_REPLY) == routed and len(large.requests) == routed and r.headers["x-d1a-route"] == ("large" if routed else "none")
 
 
+def test_a_target_set_without_tools_never_gets_a_chat_with_tools(monkeypatch, tmp_path, targets):
+    """A large model served without tool calling refuses any request carrying `tools` (HTTP 400). With "tools": false on
+    its target, an agent's chat (`tools` sent, a tool turn included) is answered by D1A with no tier pass run, its
+    max_tokens past D1A's limit cut to it; a chat without `tools` is still forwarded, and the card says so."""
+    large = targets(json_reply(200, LARGE_REPLY))
+    target = {"kind": "openai", "url": large.url, "model": "big-model", "timeout_s": 5, "tools": False}
+    calls = configure(tmp_path, monkeypatch, large_url=large.url, tiers={"debug the scheduler": "large"}, large={"target": target})
+    with TestClient(serve.app) as client:
+        r = chat(client, "debug the scheduler", tools=TOOLS, max_tokens=openai_compat.MAX_TOKENS + 1000)
+        assert content(r) == D1A_TEXT and r.headers["x-d1a-route"] == "none" and calls["chat"][-1].max_tokens == openai_compat.MAX_TOKENS
+        r = client.post("/v1/chat/completions", headers=SIGNED, json={"messages": TOOL_TURN, "tools": TOOLS})
+        assert content(r) == D1A_TEXT and r.headers["x-d1a-route"] == "none"
+        assert large.requests == [] and calls["tier"] == []
+        assert chat(client, "debug the scheduler").json() == LARGE_REPLY and len(large.requests) == 1
+    assert next(c for c in serve.app.state.routes.card() if c["name"] == "large")["tools"] is False
+
+
 def waiting(n):
     """Until n chats wait for a large-model slot (5 s at most)."""
     for _ in range(500):
@@ -699,7 +716,9 @@ def test_startup_refuses_a_bad_routes_file_and_says_when_routes_are_open_to_ever
            good | {"target": good["target"] | {"url": "file:///etc/passwd"}}, good | {"target": good["target"] | {"kind": "shell"}},
            {"name": "large", "target": {"kind": "openai", "url": "http://127.0.0.1:1/v1/chat/completions"}},
            {"name": "large", "target": {"kind": "openai", "url": "http://127.0.0.1:1/", "model": "m"}, "max_in_flight": 0},
-           {"name": "large", "target": {"kind": "openai", "url": "http://127.0.0.1:1/", "model": "m"}, "min_tier": "small"}]
+           {"name": "large", "target": {"kind": "openai", "url": "http://127.0.0.1:1/", "model": "m"}, "min_tier": "small"},
+           {"name": "large", "target": {"kind": "openai", "url": "http://127.0.0.1:1/", "model": "m", "tools": "no"}},
+           good | {"target": good["target"] | {"tools": False}}]
     for spec in bad:
         path.write_text(json.dumps({"routes": [spec]}), encoding="utf-8")
         with pytest.raises(SystemExit) as e:
@@ -724,7 +743,7 @@ def test_pull_requests_are_read_from_links_and_references_only():
 
 # --- the routes' live state on GET /v1/models -----------------------------------------------------------------------------
 
-CARD_KEYS = {"name", "kind", "repos", "is_review_min_p", "model", "max_in_flight", "min_tier", "state", "in_flight", "waiting", "client_key"}
+CARD_KEYS = {"name", "kind", "repos", "is_review_min_p", "model", "max_in_flight", "min_tier", "tools", "state", "in_flight", "waiting", "client_key"}
 
 
 def test_the_card_shows_each_routes_state_and_slots_and_never_a_url_key_or_error_text(monkeypatch, tmp_path, targets):
