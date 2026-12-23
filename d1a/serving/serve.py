@@ -35,6 +35,7 @@ Silicon the hybrid Qwen3.5 checkpoints run on MLX by default, elsewhere on torch
 """
 import argparse, asyncio, atexit, base64, copy, hashlib, hmac, json, logging, math, os, queue, random, re, subprocess, sys, threading, time, traceback, uuid
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from d1a.core.settings import get as setting
 from collections import deque
@@ -528,6 +529,7 @@ app.add_middleware(routes.ChatRoutes, routes=lambda: app.state.routes, keyed=lam
 app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"], expose_headers=["x-typesafe-request-id", "server-timing"])
 
 
+REQUEST_STATE = ContextVar("request_state", default=None)   # the running request's request.state, for its access line (name_use_case)
 PROTECTED = ("/v1", "/metrics")   # paths that need the bearer key when D1A_API_KEY is set: the API and the operational metrics
 
 
@@ -535,6 +537,7 @@ PROTECTED = ("/v1", "/metrics")   # paths that need the bearer key when D1A_API_
 async def typesafe(request, call_next):
     """Bearer auth (when API_KEY is set) and the request id every TypeSafe client reads off the response."""
     started = time.perf_counter()
+    REQUEST_STATE.set(request.state)
     if API_KEY and request.url.path.startswith(PROTECTED) and not hmac.compare_digest(request.headers.get("authorization", ""), f"Bearer {API_KEY}"):
         resp = JSONResponse({"detail": "missing or invalid API key; send Authorization: Bearer <D1A_API_KEY>"}, 401, {"www-authenticate": "Bearer"})
     else:
@@ -564,6 +567,7 @@ async def server_async():
 @app.post("/v1/systemone")
 async def systemone(req: SystemOneRequest, request: Request):
     """TypeSafe-compatible endpoint: typed questions in, typed answers out, one prefill pass."""
+    request.state.use_case = req.use_case
     async with server_async() as s:
         return await s.answer_async(req, logged(request), audited(request))
 
@@ -571,6 +575,7 @@ async def systemone(req: SystemOneRequest, request: Request):
 @app.post("/v1/systemone/media")
 async def systemone_media(req: MediaRequest, request: Request):
     """/v1/systemone with a photo, a voice clip or a video (d1a.serving.media.MediaRequest), answered by the same model."""
+    request.state.use_case = req.use_case
     async with server_async() as s:
         return await s.answer_media_async(req, logged(request), audited(request))
 
@@ -597,6 +602,24 @@ def log_chats(stream=None):
     chat = logging.getLogger(openai_compat.log.name)
     chat.handlers, chat.propagate = [handler], False
     chat.setLevel(logging.INFO)
+
+
+def name_use_case(record):
+    """Logging filter for uvicorn's access line: the use case the request named, so callers can be told apart (#456). Quoted
+    and escaped (json.dumps: printable ASCII only), as it is the caller's own text; nothing for a request that named none."""
+    name = getattr(REQUEST_STATE.get(), "use_case", None)
+    record.use_case = f" use_case={json.dumps(name)}" if name else ""
+    return True
+
+
+def log_config():
+    """uvicorn's own logging config, with name_use_case at the end of its access line."""
+    from uvicorn.config import LOGGING_CONFIG
+    config = copy.deepcopy(LOGGING_CONFIG)
+    config["formatters"]["access"]["fmt"] += "%(use_case)s"
+    config["filters"] = {"use_case": {"()": lambda: name_use_case}}
+    config["handlers"]["access"]["filters"] = ["use_case"]
+    return config
 
 
 def chat_cache(s):
@@ -735,6 +758,7 @@ class PermuteSystemOne(BaseModel):
 @app.post("/v1/systemone/permute")
 def systemone_permute(r: PermuteSystemOne, request: Request):
     """Re-run one Choice question under n_perm option orders. Returns per-order probabilities keyed by option name."""
+    request.state.use_case = r.request.use_case
     q = r.request.questions.get(r.question)
     if q is None or q.type != "choice": raise HTTPException(422, "question must be an existing choice question")
     if q.ask_if: raise HTTPException(422, "permute re-runs one question alone: drop its ask_if")
@@ -753,6 +777,7 @@ def systemone_permute(r: PermuteSystemOne, request: Request):
 @app.post("/v1/systemone/separate")
 def systemone_separate(req: SystemOneRequest, request: Request):
     """Answer each question in its own request against the same state (N passes). For packed-vs-separate comparison."""
+    request.state.use_case = req.use_case
     if conditional(req): raise HTTPException(422, "separate answers each question alone: ask_if needs the questions it names")
     with server() as s:
         parts = [s.answer(req.model_copy(update={"questions": {qid: q}}), logged(request) is not False) for qid, q in req.questions.items()]
@@ -926,7 +951,7 @@ def main():
     del model, s
     log_chats()
     import uvicorn
-    uvicorn.run(app, host=a.host, port=a.port, timeout_keep_alive=KEEP_ALIVE_S)
+    uvicorn.run(app, host=a.host, port=a.port, timeout_keep_alive=KEEP_ALIVE_S, log_config=log_config())
 
 
 if __name__ == "__main__":
