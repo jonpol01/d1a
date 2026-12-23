@@ -98,12 +98,13 @@ decides where the output goes. On the serving host, the LaunchAgents write it to
 | Line | When | Holds |
 |---|---|---|
 | startup lines | once, at start | the run, device, backend and dtype, the load time, warnings (an uncalibrated checkpoint, a device that failed its test); `--show-config` prints the settings instead of serving |
-| `INFO: <client> - "POST /v1/systemone HTTP/1.1" 200 OK` | each request (uvicorn) | the client address, method, path and status; never the body |
+| `INFO: <client> - "POST /v1/systemone HTTP/1.1" 200 OK[ use_case="<name>"]` | each request (uvicorn) | the client address, method, path and status, and the [`use_case`](USAGE.md#the-system-one-api) a System One request named, so callers behind one address can be told apart. The name is quoted and escaped, at most 64 characters as sent; nothing else from the body |
 | `<date> <time> chat: N prompt tokens (M cached), K completion tokens, T s[, tools][, empty answer after <roles> \| , cut off by max_tokens before any text]` | each chat, unless `D1A_CHAT_LOG=0` | counts and time only; never the prompt or the answer. M is the prompt tokens taken from the [prompt cache](USAGE.md#chat-with-d1a). An answer with no text and no tool call ends with the roles of the last three messages (for example `user > assistant(tool_calls) > tool`; a role outside the OpenAI roles is logged as `other`), never their text; one cut off by `max_tokens` before any text says so instead |
 | a traceback | an error | the code path that failed |
 
-None of these hold request or answer text, so they are safe to keep and to share in a bug report. About 90 bytes a
-request: a busy day of 10,000 requests adds under 1 MB. Rotation is left to whatever keeps the log.
+None of these hold request or answer text, so they are safe to keep and to share in a bug report. A use case is a label
+for the caller, so never put private text in it. About 90 bytes a request: a busy day of 10,000 requests adds under 1 MB.
+Rotation is left to whatever keeps the log.
 
 The decision log (`D1A_FEEDBACK_LOG`, [Self-learning](#self-learning)) is separate and off by default. When it is on,
 it does hold each request's text and answers, because outcomes are matched to them.
