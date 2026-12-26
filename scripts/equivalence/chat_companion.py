@@ -1,17 +1,23 @@
-"""Chat on PyTorch with and without a companion model (d1a/serving/chat_companion.py, #458), on real weights: time, text and
-the longest wait of a decision. In a process of its own; it never talks to a running server.
+"""Chat on PyTorch with and without a companion model (d1a/serving/chat_companion.py, #458), on real weights: time, text, how
+long a decision waits, and the decisions themselves. In a process of its own; it never talks to a running server.
 
   python scripts/equivalence/chat_companion.py <LoRA run> <companion: folder or repo@commit> [--words 200] [--out result.json]
 
-Made-up chats only. Each kind is answered by the server's own generate_chat, with and without the companion in turns
-(off on, on off, off on), after one answer that is not counted. Reported for each kind, at temperature 0 and drawn with a seed:
-- time: the middle of three answers each way, and how far the three lie apart;
-- text: is every token the same? If not, the first other token, and at that place, with the same text before it, the two
-  best scores without the companion and how far the scores of the two ways lie apart. Rounding shows as a small distance;
-- wait: the longest and the middle time between two places where a waiting decision is answered, the prompt's reading left out.
-Then the parts of a round: the main model's step, a guess, and scoring one or several tokens against the vocabulary."""
+Four parts, saved to --out as each one ends:
+1. parts: what a round costs: the main model's step, the guesses, scoring one or several tokens against the vocabulary.
+2. kinds: made-up chats, answered by the server's own generate_chat in three ways, in turns, after one answer that is not
+   counted: "without" the companion, "with" it, and "together", which also scores a round's tokens in one go (only here:
+   the server scores them one by one). For each kind, at temperature 0 and drawn with a seed:
+   - time: the middle of three answers each way, and how far the three lie apart;
+   - text: is every token the one drawn without the companion? If not, the first other token and, at that place, with the
+     same text before it, how close the two tokens were and how far the scores of the two ways lie apart (rounding).
+3. waits: made-up decisions that come in at random moments of a long chat, through the server's own queue and model thread
+   (serve.Server), without and with the companion in turns: how long each waited for its pass, and is its answer the same?
+4. suites: every record of the card suites' development partitions, once with no chat and no companion, once in the middle
+   of a chat with it: are the probabilities the same?"""
 import argparse
 import json
+import random
 import statistics as st
 import time
 from dataclasses import replace
@@ -20,14 +26,17 @@ import torch
 
 from d1a.backends.checkpoint import Checkpoint, LoadOptions
 from d1a.backends.device import default_device, sync
-from d1a.eval.suite import write_json
-from d1a.serving import chat_companion, openai_compat as oc
+from d1a.eval.suite import load_split, write_json
+from d1a.serving import chat_companion, openai_compat as oc, serve
+from d1a.training.data import materialize
 
 TOOLS = [{"type": "function", "function": {"name": "find_stock", "description": "Look up how many pieces of an item are on the shelves",
                                            "parameters": {"type": "object", "properties": {"item": {"type": "string"}, "depot": {"type": "string"}}, "required": ["item"]}}}]
 NOTE = "The depot opens at nine and closes at six. Parcels above twenty kilograms go to gate four, the others to gate two. 倉庫の棚は毎週金曜日に数え直します。 "
 CRATES = "How many blue crates are left in the north depot?"
 CALL = {"id": "call_1", "type": "function", "function": {"name": "find_stock", "arguments": '{"item": "blue crate", "depot": "north"}'}}
+CARD_SUITES = ("v7/decision-v7", "v4/transfer-v4", "hard-v1", "devtools-v1", "documents-v1")
+WAYS = ("without", "with", "together")
 user = lambda text: {"role": "user", "content": text}
 CHATS = {
     "short question": ([user("What does a pallet jack do?")], None),
@@ -40,11 +49,21 @@ CHATS = {
 }
 
 
-def answer(model, tok, chat, words, temperature, companion, scores=None, seed=7):
-    """One answer -> its tokens, seconds, and the milliseconds between the places where a decision can come in. scores: a list
-    that receives each token's scores (slower: not for timing)."""
+class Together:
+    """next_logits for "together": the first token drawn of a step scores all of the step's tokens, the others read theirs."""
+    def __init__(self): self.step, self.scores, self.one = None, None, oc.next_logits
+
+    def __call__(self, lm, hidden):
+        step = hidden._base   # the last hidden states of the step this token belongs to: (1, tokens, size)
+        if step is None or not 1 < step.shape[1] <= chat_companion.AHEAD + 1: return self.one(lm, hidden)
+        if self.step is not step: self.step, self.scores = step, self.one(lm, step[0])
+        return self.scores[(hidden.storage_offset() - step.storage_offset()) // step.shape[2]]
+
+
+def answer(model, tok, chat, words, temperature, way, companion, scores=None, seed=7):
+    """One answer -> its tokens, seconds and end. scores: a list that receives each token's scores (slower: not for timing)."""
     messages, tools = chat
-    drew, at, sample = [], [], oc.sample
+    drew, sample, one = [], oc.sample, oc.next_logits
 
     def keep(logits, *a):
         if scores is not None: scores.append(logits.float().cpu())
@@ -53,24 +72,53 @@ def answer(model, tok, chat, words, temperature, companion, scores=None, seed=7)
     req = oc.ChatRequest(messages=messages, tools=tools, temperature=temperature, top_p=0.95 if temperature else 1.0, max_tokens=words)
     torch.manual_seed(seed)
     oc.sample = keep
+    if way == "together": oc.next_logits = Together()
     try:
         t = time.perf_counter()
-        body = oc.generate_chat(model, tok, req, between=lambda: drew and at.append(time.perf_counter()), companion=companion)
+        body = oc.generate_chat(model, tok, req, companion=None if way == "without" else companion)
         seconds = time.perf_counter() - t
     finally:
-        oc.sample = sample
-    return {"tokens": drew, "seconds": seconds, "waits": [(b - a) * 1000 for a, b in zip(at, at[1:])], "finish": body["choices"][0]["finish_reason"]}
+        oc.sample, oc.next_logits = sample, one
+    return {"tokens": drew, "seconds": seconds, "finish": body["choices"][0]["finish_reason"]}
 
 
 def first_other(model, tok, chat, words, temperature, companion):
-    """None when both ways draw the same tokens, else where they part and how close the scores were there."""
-    a, b = [], []
-    off, on = (answer(model, tok, chat, words, temperature, c, s)["tokens"] for c, s in ((None, a), (companion, b)))
-    i = next((i for i, (x, y) in enumerate(zip(off, on)) if x != y), None if len(off) == len(on) else min(len(off), len(on)))
-    if i is None: return None
-    best = a[i].topk(2)
-    return {"token": i, "of": len(off), "without": off[i], "with": on[i], "best two without": best.indices.tolist(), "their distance": float(best.values[0] - best.values[1]),
-            "distance of the two tokens": float(a[i][off[i]] - a[i][on[i]]), "scores apart, largest": float((a[i] - b[i]).abs().max()), "scores apart, at the best two": float((a[i] - b[i])[best.indices].abs().max())}
+    """{way: None when it draws the tokens drawn without the companion, else where they part and how close the scores were}."""
+    kept = {way: [] for way in WAYS}
+    drew = {way: answer(model, tok, chat, words, temperature, way, companion, kept[way])["tokens"] for way in WAYS}
+    off, a, out = drew["without"], kept["without"], {}
+    for way in WAYS[1:]:
+        on, b = drew[way], kept[way]
+        i = next((i for i, (x, y) in enumerate(zip(off, on)) if x != y), None)
+        same = [float((x - y).abs().max()) for x, y in zip(a[:i], b[:i])]   # up to there both read the same text
+        out[way] = {"rounding before, largest": max(same, default=0.0), "other": None if i is None else {
+            "token": i, "of": len(off), "without": off[i], way: on[i], "the two tokens' scores apart": float(a[i][off[i]] - a[i][on[i]]),
+            "their scores apart in the two ways": float((a[i] - b[i])[[off[i], on[i]]].abs().max())}}
+    return out
+
+
+def kinds(model, tok, companion, words, chats=CHATS, say=print):
+    out = {}
+    for name, chat in chats.items():
+        for how, temperature in (("temperature 0", 0.0), ("drawn", 1.0)):
+            for way in WAYS[:2]: answer(model, tok, chat, words, temperature, way, companion)   # not counted
+            got = {way: [] for way in WAYS}
+            for turn in range(3):
+                for way in WAYS[turn:] + WAYS[:turn]: got[way].append(answer(model, tok, chat, words, temperature, way, companion))
+            r = {way: {"seconds": st.median(x["seconds"] for x in g), "apart": max(x["seconds"] for x in g) / min(x["seconds"] for x in g) - 1, "tokens": len(g[0]["tokens"]),
+                       "finish": g[0]["finish"], "repeats the same": all(x["tokens"] == g[0]["tokens"] for x in g)} for way, g in got.items()}
+            a_token = {way: r[way]["seconds"] / r[way]["tokens"] for way in WAYS}   # a reply that parts can be longer or shorter
+            r["less time"] = {way: 1 - a_token[way] / a_token["without"] for way in WAYS[1:]}
+            r["text"] = first_other(model, tok, chat, words, temperature, companion)
+            out[f"{name}, {how}"] = r
+            say(f"{name}, {how}: {r['without']['tokens']} tokens, {r['without']['seconds']:.2f} s; " + "; ".join(
+                f"{way} {r['less time'][way]:.0%} less time, " + ("same text" if (o := r["text"][way]["other"]) is None else f"another token at {o['token']}, {o["the two tokens' scores apart"]:.3f} apart")
+                for way in WAYS[1:]), flush=True)
+    whole = {way: sum(r[way]["seconds"] / r[way]["tokens"] * r["without"]["tokens"] for r in out.values()) for way in WAYS}
+    total = {way: {"less time": 1 - whole[way] / whole["without"], "worst kind": min(r["less time"][way] for r in out.values()), "same text": {
+        how: f"{sum(r['text'][way]['other'] is None for k, r in out.items() if k.endswith(how))} of {sum(k.endswith(how) for k in out)}" for how in ("temperature 0", "drawn")}} for way in WAYS[1:]}
+    say(json.dumps(total, indent=1), flush=True)
+    return {"all": total, "each": out}
 
 
 def parts(model, companion, times=30):
@@ -93,32 +141,83 @@ def parts(model, companion, times=30):
         one, together = torch.stack([oc.next_logits(lm, h) for h in hidden]), oc.next_logits(lm, hidden)
         return {"step, 1 token": step[1], f"step, {many} tokens": step[many],
                 f"{many - 1} guesses": ms(lambda: chat_companion.guess(companion, embed, 1, hidden[None, -1:], shared, 500, many - 1)),
-                "scoring 1 token": ms(lambda: int(oc.next_logits(lm, hidden[0]).argmax())), f"scoring {many} together": ms(lambda: oc.next_logits(lm, hidden).argmax(-1).tolist()),
+                "scoring 1 token": ms(lambda: int(oc.next_logits(lm, hidden[0]).argmax())), f"scoring {many} one by one": ms(lambda: [int(oc.next_logits(lm, h).argmax()) for h in hidden]),
+                f"scoring {many} together": ms(lambda: oc.next_logits(lm, hidden).argmax(-1).tolist()),
                 "together: same best tokens": bool((one.argmax(-1) == together.argmax(-1)).all()), "together: scores apart, largest": float((one - together).abs().max())}
 
 
-def run(model, tok, companion, words=200, chats=CHATS, say=print):
-    out = {"kinds": {}}
-    for name, chat in chats.items():
-        for way, temperature in (("temperature 0", 0.0), ("drawn", 1.0)):
-            answer(model, tok, chat, words, temperature, companion)   # not counted
-            got = {False: [], True: []}
-            for on in (False, True, True, False, False, True):
-                got[on].append(answer(model, tok, chat, words, temperature, companion if on else None))
-            off, on = ({"seconds": st.median(x["seconds"] for x in g), "apart": max(x["seconds"] for x in g) / min(x["seconds"] for x in g) - 1, "tokens": len(g[0]["tokens"]), "finish": g[0]["finish"],
-                        "longest wait, ms": max(max(x["waits"], default=0) for x in g), "middle wait, ms": st.median(w for x in g for w in x["waits"] or [0])} for g in (got[False], got[True]))
-            r = out["kinds"][f"{name}, {way}"] = {"without": off, "with": on, "repeats give the same tokens": all(x["tokens"] == g[0]["tokens"] for g in got.values() for x in g),
-                                                  "less time": 1 - (on["seconds"] / on["tokens"]) / (off["seconds"] / off["tokens"]), "first other token": first_other(model, tok, chat, words, temperature, companion)}
-            other = r["first other token"]
-            say(f"{name}, {way}: {off['tokens']} tokens, {off['seconds']:.2f} s -> {on['seconds']:.2f} s ({r['less time']:.0%} less a token), longest wait {off['longest wait, ms']:.0f} -> {on['longest wait, ms']:.0f} ms, "
-                + ("the same text" if other is None else f"another token at {other['token']}: {other['distance of the two tokens']:.3f} apart, rounding {other['scores apart, largest']:.3f}"), flush=True)
-    k = out["kinds"].values()
-    a, b = (sum(r[w]["seconds"] / r[w]["tokens"] * r["without"]["tokens"] for r in k) for w in ("without", "with"))
-    out["all"] = {"less time": 1 - b / a, "worst kind": min(r["less time"] for r in k), "same text": sum(r["first other token"] is None for r in k), "kinds": len(k),
-                  "longest wait, ms": [max(r[w]["longest wait, ms"] for r in k) for w in ("without", "with")]}
-    out["parts, ms"] = parts(model, companion)
-    say(json.dumps({x: out[x] for x in ("all", "parts, ms")}, indent=1))
-    return out
+class Chatting:
+    """A long chat after another on the server's model thread for as long as the block runs, as chat requests are run."""
+    def __init__(self, server, companion, words): self.server, self.companion, self.words, self.on, self.chats = server, companion, words, True, 0
+
+    def one(self):
+        self.chats += 1
+        req = oc.ChatRequest(messages=CHATS["long answer"][0], temperature=0, max_tokens=self.words)
+        done = self.server.run_task(lambda model, tok: oc.generate_chat(model, tok, req, between=self.between, companion=self.companion))
+        done.add_done_callback(lambda f: self.on and not f.exception() and self.one())
+        return done
+
+    def between(self):
+        self.started = True
+        self.server.between_tokens()
+
+    def __enter__(self):
+        self.started, first = False, self.one()
+        while not self.started: time.sleep(0.01); first.done() and first.result()
+        return self
+
+    def __exit__(self, *_):
+        self.on = False
+        self.server.run_task(lambda model, tok: None).result()   # after the chat that is running
+        self.server.run_task(lambda model, tok: None).result()   # and one it may just have queued
+
+
+def decide(server, rec):
+    """One decision -> its probabilities, and the milliseconds it waited before its pass."""
+    t = time.perf_counter()
+    probs, stats = server.submit(rec, cache=False).result()
+    return probs, (time.perf_counter() - t) * 1000 - stats["latency_ms"]
+
+
+def far(a, b): return max(abs(x - y) for p, q in zip(a, b) for x, y in zip(p, q))
+
+
+def waits(server, companion, words, each=150, turns=4, say=print):
+    """each * turns / 2 decisions a way, at moments drawn with a seed."""
+    from d1a.core.api import SystemOneRequest, to_record
+    recs = [to_record(SystemOneRequest.model_validate({"model": "d1a-latest", "state": f"A parcel of {n} kg arrived at gate {n % 4 + 1} with a torn corner. The driver says it was dry on the way.",
+                                                       "questions": {"damaged": {"type": "noul", "instructions": "Did the parcel arrive damaged?"},
+                                                                     "next": {"type": "choice", "instructions": "What should happen to it next?", "criteria": {"accept": "Take it in", "inspect": "Open and check it", "return": "Send it back"}}}}))[0] for n in range(2, 2 + each)]
+    alone, out, rng = [decide(server, r)[0] for r in recs], {way: {"ms": [], "far": 0.0} for way in WAYS[:2]}, random.Random(458)
+    for turn in range(turns):
+        way = WAYS[(turn + turn // 2) % 2]   # without, with, with, without
+        with Chatting(server, companion if way == "with" else None, words):
+            for r, quiet in zip(recs, alone):
+                time.sleep(rng.uniform(0, 0.25))
+                probs, ms = decide(server, r)
+                out[way]["ms"].append(ms); out[way]["far"] = max(out[way]["far"], far(probs, quiet))
+    res = {way: {"decisions": len(x["ms"]), "longest, ms": max(x["ms"]), "five longest, ms": [round(y, 1) for y in sorted(x["ms"])[-5:]], "99 in 100 under, ms": sorted(x["ms"])[int(len(x["ms"]) * .99) - 1], "middle, ms": st.median(x["ms"]), "largest change of a probability": x["far"]} for way, x in out.items()}
+    res["longest wait, with against without"] = res["with"]["longest, ms"] / res["without"]["longest, ms"] - 1
+    say(json.dumps(res, indent=1), flush=True)
+    return res
+
+
+def suites(server, companion, words, names=CARD_SUITES, most=None, say=print):
+    """In a drawn order, so a part of it already says something about every suite."""
+    recs = [(s, materialize(r)) for s in names for r in load_split(f"evals/{s}", "development")]
+    random.Random(458).shuffle(recs)
+    recs = recs[:most]
+    quiet = [decide(server, r)[0] for _, r in recs]
+    out = {s: {"records": 0, "largest change of a probability": 0.0, "other answers": 0} for s in names}
+    with Chatting(server, companion, words) as chat:
+        for (s, r), was in zip(recs, quiet):
+            now, x = decide(server, r)[0], out[s]
+            x["records"] += 1
+            x["largest change of a probability"] = max(x["largest change of a probability"], far(now, was))
+            x["other answers"] += any(max(range(len(p)), key=p.__getitem__) != max(range(len(q)), key=q.__getitem__) for p, q in zip(now, was))
+    res = {"chats meanwhile": chat.chats, "each": out}
+    say(json.dumps(res, indent=1), flush=True)
+    return res
 
 
 def main():
@@ -127,9 +226,22 @@ def main():
     a = p.parse_args()
     opts = replace(LoadOptions.from_env(), backend="torch", merge=False)
     if a.device != "cpu" and opts.dtype is None: opts = replace(opts, dtype=torch.bfloat16)   # as the server loads it
-    tok, model = Checkpoint(a.run).load(a.device, opts)
-    out = run(model, tok, chat_companion.load_companion(a.companion, model.lm), a.words)
-    if a.out: write_json(a.out, out)
+    ck = Checkpoint(a.run)
+    tok, model = ck.load(a.device, opts)
+    companion, out = chat_companion.load_companion(a.companion, model.lm), {}
+
+    def keep(name, result):
+        out[name] = result
+        if a.out: write_json(a.out, out, atomic=True)
+    keep("parts, ms", parts(model, companion))
+    print(json.dumps(out["parts, ms"], indent=1), flush=True)
+    keep("kinds", kinds(model, tok, companion, a.words))
+    server = serve.Server(ck, tok, model, a.device, release_date="1970-01-01")   # no port: its queue and its model thread only
+    try:
+        keep("waits", waits(server, companion, a.words))
+        keep("suites", suites(server, companion, a.words))
+    finally:
+        server.close()
 
 
 if __name__ == "__main__":
