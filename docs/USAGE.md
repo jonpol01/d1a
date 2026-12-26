@@ -154,6 +154,12 @@ chat UIs) can use D1A instead of a separate chat server (#274).
   `D1A_MERGE=0 python -m d1a.serving.serve --run JohnP1/d1a-e2b-it@v0.6 --port 8009`. Chat then generates on PyTorch: the
   same answers as transformers' own generation, without the MLX prompt cache, so a long conversation reads its whole prompt
   each turn. Tool calls parse as on MLX.
+- **Guessing ahead on PyTorch** (off unless `D1A_CHAT_COMPANION` names one): Gemma 4's small companion model guesses the
+  next three tokens, and the main model reads them in one step instead of three. The main model still draws every token
+  itself, in the same order: a guess that is not the token it draws is thrown away, with everything after it. So the reply,
+  its end, its tool calls and what a seed gives do not depend on the guesses, only the time does. On a GPU, reading several
+  tokens at once can round differently from reading them one by one, so two tokens that are practically tied can swap.
+  The chat log shows how many guesses were right.
 - **What changes:** chat runs with the adapter off, on the server's model thread between decision requests. A decision
   that arrives during a chat is answered between two of the chat's tokens (or, while a long prompt is being read, between two chunks of it), with the adapter on for it and off again
   after, so it waits about one token rather than the whole answer, and the chat's answer is the same as without it.

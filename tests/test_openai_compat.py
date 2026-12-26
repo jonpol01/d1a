@@ -107,7 +107,7 @@ def held(model, chat_prompts="the server's prompt cache", tok="tok"):
         except Exception as e: f.set_exception(e)
         return f
     s = SimpleNamespace(model=model, checkpoint=SimpleNamespace(path="/nowhere"), run_task=run_task, between_tokens=lambda: None,
-                        chat_prompts=chat_prompts, tok=tok)
+                        chat_prompts=chat_prompts, companion=None, tok=tok)
 
     @asynccontextmanager
     async def server_async():
@@ -123,7 +123,7 @@ def test_chat_on_a_merged_model_is_refused_with_501(monkeypatch):
 
 
 def test_a_stream_sends_each_piece_as_it_comes_then_the_finish_and_done(monkeypatch):
-    def fake_generate(model, tok, req, model_dir=None, model_name="d1a", on_text=None, between=None, cache=None, context=None):
+    def fake_generate(model, tok, req, model_dir=None, model_name="d1a", on_text=None, between=None, cache=None, context=None, companion=None):
         assert cache == "the server's prompt cache"   # every chat of the server shares one, so a next step finds the last one's
         for piece in ("Hel", "lo"): on_text(piece)
         return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Hello"}}]}
@@ -142,7 +142,7 @@ def test_a_stream_with_tools_sends_the_text_before_a_tool_call_as_it_comes_then_
     """A chat app that always sends tools (a calculator) got its whole answer in one chunk, after 24 s and 38 s of an empty
     screen. The text before the first <|tool_call> marker now streams as it comes; the calls follow once parsed."""
     call = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Tokyo"}'}}
-    def fake_generate(model, tok, req, model_dir=None, model_name="d1a", on_text=None, between=None, cache=None, context=None):
+    def fake_generate(model, tok, req, model_dir=None, model_name="d1a", on_text=None, between=None, cache=None, context=None, companion=None):
         for piece in ("Let me ", "check<", '|tool_call>call:get_weather{city:<|"|>Tokyo<|"|>}<tool_call|>'): on_text(piece)
         return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "Let me check", "tool_calls": [call]}}]}
     monkeypatch.setattr(serve, "server_async", held(SimpleNamespace(loras=["one"])))
@@ -205,7 +205,7 @@ def test_a_streamed_answer_never_streams_the_thinking(monkeypatch):
     """The thought channel streamed token by token as the answer's text; it now stays out of the content deltas and comes
     once as reasoning_content, before the tool calls."""
     call = {"id": "call_1", "type": "function", "function": {"name": "scan", "arguments": '{"path": "src"}'}}
-    def fake_generate(model, tok, req, model_dir=None, model_name="d1a", on_text=None, between=None, cache=None, context=None):
+    def fake_generate(model, tok, req, model_dir=None, model_name="d1a", on_text=None, between=None, cache=None, context=None, companion=None):
         for piece in ("<|channel>thou", "ght\nThe scan needs the diff first.<chan", "nel|>Scanning <", "|tool_call>call:scan{}<tool_call|>"): on_text(piece)
         return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "Scanning",
                                                                          "reasoning_content": "The scan needs the diff first.", "tool_calls": [call]}}]}
@@ -328,7 +328,7 @@ def test_a_prompt_past_the_models_context_is_refused_with_openais_error(tmp_path
 def test_d1a_chat_cache_mb_0_turns_the_chat_prompt_cache_off(monkeypatch):
     seen = []
 
-    def fake_generate(model, tok, req, model_dir=None, model_name="d1a", on_text=None, between=None, cache=None, context=None):
+    def fake_generate(model, tok, req, model_dir=None, model_name="d1a", on_text=None, between=None, cache=None, context=None, companion=None):
         seen.append(cache)
         return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Hello"}}]}
     monkeypatch.setattr(serve, "server_async", held(SimpleNamespace(loras=["one"]), chat_prompts=None))

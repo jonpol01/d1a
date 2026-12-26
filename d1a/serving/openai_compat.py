@@ -31,6 +31,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from d1a.serving import chat_companion
+
 log = logging.getLogger("d1a.chat")
 DEFAULT_MAX_TOKENS = 1024
 PREFILL_STEP = 2048   # tokens per prefill chunk: mlx-lm's default, so a chat's cache matches generate_step's own
@@ -394,10 +396,19 @@ def next_logits(lm, hidden):
     return torch.tanh(logits / cap) * cap if cap else logits
 
 
-def pieces_torch(model, tok, prompt, limit, temperature, top_p, eos, between=None):
+def tokens_torch(lm, res, draw):
+    """The reply's tokens, one per step on the model's own KV cache, after res, the pass that read the prompt's end."""
+    import torch
+    while True:
+        token = draw(res.last_hidden_state[0, -1])
+        yield token
+        res = lm(input_ids=torch.tensor([[token]], device=res.last_hidden_state.device), past_key_values=res.past_key_values, use_cache=True)
+
+
+def pieces_torch(model, tok, prompt, limit, temperature, top_p, eos, between=None, companion=None, stats=None):
     """pieces for a PyTorch DecisionModel with its adapter unmerged: the prompt in PREFILL_STEP chunks with between() after
-    each (a decision waits one chunk, not the whole prompt, #290), then one token per step on the model's own KV cache.
-    -> the same steps as pieces."""
+    each (a decision waits one chunk, not the whole prompt, #290), then one token per step on the model's own KV cache, or
+    several with a companion model (chat_companion, #458), which gives the same tokens. -> the same steps as pieces."""
     import torch
     if model.hybrid:
         raise ValueError("chat on PyTorch runs attention-only bases (Gemma 4); a hybrid base chats on MLX")
@@ -406,13 +417,15 @@ def pieces_torch(model, tok, prompt, limit, temperature, top_p, eos, between=Non
     add_special = tok.bos_token is None or not prompt.startswith(tok.bos_token)
     ids = tok.encode(prompt, add_special_tokens=add_special)
     past, out, text = None, [], ""
+    shared = {"return_shared_kv_states": True} if companion is not None else {}
+    draw = lambda hidden: sample(next_logits(lm, hidden), temperature, top_p)
     with torch.no_grad():
         for a in range(0, len(ids), PREFILL_STEP):
-            res = lm(input_ids=torch.tensor([ids[a:a + PREFILL_STEP]], device=device), past_key_values=past, use_cache=True)
+            res = lm(input_ids=torch.tensor([ids[a:a + PREFILL_STEP]], device=device), past_key_values=past, use_cache=True, **shared)
             past = res.past_key_values
             between()
-        for n in range(limit):
-            token = sample(next_logits(lm, res.last_hidden_state[0, -1]), temperature, top_p)
+        for n, token in enumerate(chat_companion.tokens(lm, companion, res, len(ids), limit, draw, between, stats if stats is not None else {})
+                                  if companion is not None else tokens_torch(lm, res, draw)):
             if token in eos:
                 yield "", n, "stop"; return
             out.append(token)
@@ -422,17 +435,16 @@ def pieces_torch(model, tok, prompt, limit, temperature, top_p, eos, between=Non
             if n + 1 == limit:
                 yield piece, n + 1, "length"; return
             yield piece, n + 1, None
-            res = lm(input_ids=torch.tensor([[token]], device=device), past_key_values=past, use_cache=True)
-            past = res.past_key_values
 
 
-def generate_chat(model, tok, req, model_dir=None, model_name="d1a", on_text=None, between=None, cache=None, context=None):
+def generate_chat(model, tok, req, model_dir=None, model_name="d1a", on_text=None, between=None, cache=None, context=None, companion=None):
     """One chat completion with the adapter off. Run on the model thread (Server.run_task). on_text, if given, receives
     each new piece of the answer as it is generated (streaming), never text past a stop string. between, if given, is
     called after every token and between the prompt's prefill chunks, still inside the adapter switch
     (Server.between_tokens: the decisions waiting meanwhile, #289, #290). cache, a PromptCache, holds adapter-off caches
     only: never pass it one a decision wrote. context: the longest prompt plus completion allowed (context_length), the
-    model's own when not given; a longer request raises ContextTooLong before any prefill. -> the OpenAI response body."""
+    model's own when not given; a longer request raises ContextTooLong before any prefill. companion: the model that guesses
+    ahead on PyTorch (chat_companion, #458), for time only. -> the OpenAI response body."""
     messages = chat_messages(req)
     prompt = tok.apply_chat_template(messages, tools=req.tools or None, tokenize=False, add_generation_prompt=True)
     prompt_tokens = check_context(tok, req, context or context_length(model_dir), prompt)   # before any prefill
@@ -441,7 +453,7 @@ def generate_chat(model, tok, req, model_dir=None, model_name="d1a", on_text=Non
     system = system if system and prompt.startswith(system) else None   # a template that renders it differently alone: no mark
     limit = completion_limit(req)
     if getattr(model, "backend", None) == "torch":   # PyTorch: no mlx-lm, no prompt cache
-        steps = lambda stats: pieces_torch(model, tok, prompt, limit, req.temperature, req.top_p, eos_ids(tok, model_dir), between)
+        steps = lambda stats: pieces_torch(model, tok, prompt, limit, req.temperature, req.top_p, eos_ids(tok, model_dir), between, companion, stats)
     else:
         from mlx_lm.sample_utils import make_sampler
         from mlx_lm.tokenizer_utils import TokenizerWrapper
@@ -469,8 +481,9 @@ def generate_chat(model, tok, req, model_dir=None, model_name="d1a", on_text=Non
     # real ones among smoke tests that cut a tool call short on purpose (#314)
     empty = "" if content.strip() or calls else (", cut off by max_tokens before any text" if finish == "length"
                                                  else f", empty answer after {last_roles(req.messages)}")
-    log.info("chat: %d prompt tokens (%d cached), %d completion tokens, %.1f s%s%s", prompt_tokens, stats["cached"], completion_tokens,
-             time.time() - t, ", tools" if req.tools else "", empty)
+    guessed = f", {stats['right']} of {stats['guessed']} guesses right" if "guessed" in stats else ""
+    log.info("chat: %d prompt tokens (%d cached), %d completion tokens, %.1f s%s%s%s", prompt_tokens, stats["cached"], completion_tokens,
+             time.time() - t, ", tools" if req.tools else "", guessed, empty)
     message = {"role": "assistant", "content": content.strip() or (None if calls else "")}
     if thinking:
         message["reasoning_content"] = thinking   # where OpenAI-format clients look for it; the template reads it back

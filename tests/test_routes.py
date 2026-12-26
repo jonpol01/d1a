@@ -88,7 +88,7 @@ def configure(tmp_path, monkeypatch, review_url=None, large_url=None, timeout_s=
     async def p_review(text): calls["p"].append(text); return p
     async def tier(text): calls["tier"].append(text); return (tiers or {}).get(text, "small")
 
-    def generate(model, tok, req, model_dir=None, model_name="d1a", on_text=None, between=None, cache=None, context=None):
+    def generate(model, tok, req, model_dir=None, model_name="d1a", on_text=None, between=None, cache=None, context=None, companion=None):
         calls["chat"].append(req)
         if on_text: on_text(D1A_TEXT)
         return {"id": "chatcmpl-d1a", "object": "chat.completion", "created": 0, "model": req.model or model_name,
@@ -107,7 +107,7 @@ def held():
     def run_task(fn):
         f = Future(); f.set_result(fn(None, None)); return f
     s = SimpleNamespace(model=SimpleNamespace(loras=["one"]), checkpoint=SimpleNamespace(path="/nowhere"), run_task=run_task,
-                        between_tokens=lambda: None, chat_prompts="the server's prompt cache", tok=None)   # made already: no mlx-lm needed
+                        between_tokens=lambda: None, chat_prompts="the server's prompt cache", companion=None, tok=None)   # made already: no mlx-lm needed
 
     @asynccontextmanager
     async def server_async():

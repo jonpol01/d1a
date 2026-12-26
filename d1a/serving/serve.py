@@ -68,6 +68,7 @@ OUTCOME_CALIBRATOR = setting("D1A_OUTCOME_CALIBRATOR")             # set = apply
 CHAT_LOG = setting("D1A_CHAT_LOG") == "1"                           # print a line per chat (log_chats); counts and time, never text
 CHAT_CONTEXT = int(setting("D1A_CHAT_CONTEXT") or 0) or None       # a chat's prompt + completion cap below the model's context; unset: the model's
 CHAT_CACHE_MB = int(setting("D1A_CHAT_CACHE_MB"))                   # the chat prompt cache's budget (openai_compat.PromptCache); 0 disables
+CHAT_COMPANION = setting("D1A_CHAT_COMPANION")                      # the model that guesses ahead in chats on PyTorch (chat_companion, #458); unset: none
 CHAT_NAME = setting("D1A_CHAT_NAME")                                # the model id /v1/chat/completions answers as (#274)
 ROUTES_FILE = setting("D1A_ROUTES")                                 # set = route chats to other models (d1a.serving.routes, #419); needs D1A_API_KEY
 EMBED_GGUF, EMBED_NAME = setting("D1A_EMBED_GGUF"), setting("D1A_EMBED_NAME")   # /v1/embeddings: a GGUF embedder via llama.cpp; unset = off
@@ -150,6 +151,7 @@ class Server:
     batched_requests: int = 0
     release_date: str = field(default="")   # for the TypeSafe model card; resolved once (may ask the Hub)
     batch_ms: deque = field(default_factory=lambda: deque(maxlen=512))   # model time of the most recent batches (latency_summary)
+    companion: object = None      # the chat's companion model (load_chat_companion), None without one
     chat_prompts: object = None   # the chat's openai_compat.PromptCache, made by the first chat; it goes with the server at an idle unload
 
     def __post_init__(self):
@@ -632,6 +634,16 @@ def chat_cache(s):
     return s.chat_prompts
 
 
+def load_chat_companion(model):
+    """The companion model D1A_CHAT_COMPANION names, for this model; None when it is unset. Refuses to serve (SystemExit) one
+    that chat cannot use."""
+    if not CHAT_COMPANION: return None
+    if model.backend != "torch" or not getattr(model, "loras", None):
+        raise SystemExit("D1A_CHAT_COMPANION is for chat on PyTorch: serve a LoRA run with D1A_BACKEND=torch and D1A_MERGE=0, or unset it")
+    try: return openai_compat.chat_companion.load_companion(CHAT_COMPANION, model.lm)
+    except ValueError as e: raise SystemExit(str(e))
+
+
 async def is_review_p(text):
     """P(yes) of routes.IS_REVIEW about a chat message (#419), read as its zero-shot check read it: the raw text as the state,
     no use case, no date rewriting, and no calibrator, flags or rules; kept out of the decision log and the prefix cache."""
@@ -680,7 +692,7 @@ async def chat_completions(req: openai_compat.ChatRequest):
     async with server_async() as s:
         chat_server_check(s)
         model_dir = chat_model_dir(s)
-        try: body = await asyncio.wrap_future(s.run_task(lambda model, tok: openai_compat.generate_chat(model, tok, req, model_dir, CHAT_NAME, between=s.between_tokens, cache=chat_cache(s), context=context)))
+        try: body = await asyncio.wrap_future(s.run_task(lambda model, tok: openai_compat.generate_chat(model, tok, req, model_dir, CHAT_NAME, between=s.between_tokens, cache=chat_cache(s), context=context, companion=s.companion)))
         except openai_compat.ContextTooLong as e: return JSONResponse(e.body(), 400)
     return body
 
@@ -694,7 +706,7 @@ async def chat_stream(req):
         pieces, done = queue.Queue(), object()
         model_dir = chat_model_dir(s)
         context = openai_compat.context_length(model_dir, CHAT_CONTEXT)
-        future = s.run_task(lambda model, tok: openai_compat.generate_chat(model, tok, req, model_dir, CHAT_NAME, on_text=pieces.put, between=s.between_tokens, cache=chat_cache(s), context=context))
+        future = s.run_task(lambda model, tok: openai_compat.generate_chat(model, tok, req, model_dir, CHAT_NAME, on_text=pieces.put, between=s.between_tokens, cache=chat_cache(s), context=context, companion=s.companion))
         future.add_done_callback(lambda _: pieces.put(done))
         body_id, created, name = f"chatcmpl-{uuid.uuid4().hex}", int(time.time()), req.model or CHAT_NAME
         answer = openai_compat.TextWithoutThought()   # Gemma 4's thinking never streams as the answer
@@ -930,7 +942,8 @@ def main():
     def load():
         t0 = time.time()
         tok, model = ck.load(dev, opts)
-        s = Server(ck, tok, model, dev)
+        companion = load_chat_companion(model)
+        s = Server(ck, tok, model, dev, companion=companion)
         try: self_check(s.probs)
         except BaseException: s.close(); raise
         print(f"loaded {ck.requested} in {time.time() - t0:.1f} s", flush=True)
