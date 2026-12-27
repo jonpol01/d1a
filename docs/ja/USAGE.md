@@ -235,6 +235,6 @@ curl -s localhost:8009/v1/systemone/media -H 'content-type: application/json' -d
 }'
 ```
 
-`--idle-unload 600` は、リクエストがないまま 10 分が過ぎるとエンコーダーを含むモデルを解放し、次のリクエストで再びロードします（M1 Max 上の D1A-E4B で 2 s）。`GET /v1/models` はどちらの状態でも応答し、`loaded` かどうかも示します。PyTorch のチェックポイント（NVIDIA、CPU）では、代わりに `python -m d1a.serving.media --run JohnP1/d1a-e2b --port 8010` を実行してください。これは Gemma 4 の完全なモデル（bf16、E2B で約 10 GB）を、独自のプロセスとして最初のリクエスト時にロードし、10 分アイドル状態が続くと解放します。ほかの大きなプログラムと共用するマシンでは、`--load-needs-gb 50` を付けると、空きメモリが 50 GB を下回っている間は、モデルのロードが必要なリクエストを断ります（[CONFIGURATION.md](../CONFIGURATION.md)）。
+`--idle-unload 600` は、リクエストがないまま 10 分が過ぎるとエンコーダーを含むモデルを解放し、次のリクエストで再びロードします（M1 Max 上の D1A-E4B で 2 s）。`GET /v1/models` はどちらの状態でも応答し、`loaded` かどうかも示します。PyTorch のチェックポイント（NVIDIA、CPU）では、代わりに `python -m d1a.serving.media --run JohnP1/d1a-e2b --port 8010` を実行してください。これは Gemma 4 の完全なモデル（bf16、E2B で約 10 GB）を、独自のプロセスとして最初のリクエスト時にロードし、10 分アイドル状態が続くと解放します。QAT チェックポイント上のモデル（`d1a-e2b-it-qat`、`d1a-e4b-it-qat`）では、重みをそのチェックポイントだけから読み、ベースモデルの重みは読みません。ほかの大きなプログラムと共用するマシンでは、`--load-needs-gb 50` を付けると、空きメモリが 50 GB を下回っている間は、モデルのロードが必要なリクエストを断ります（[CONFIGURATION.md](../CONFIGURATION.md)）。
 
 `type` は `image`（JPEG、PNG、WebP のみ。ほかの形式や、デコードできないファイルには 422 を返します）、`audio`（WAV、FLAC、OGG、最大 30 s、サンプルレートは問いません。デコードできない音声や、サンプルを含まない音声には 422 を返します）、`video`（MP4、MOV、WebM、最大 32 MB: 16 フレームを均等にサンプリングし、それぞれをタイムスタンプ付きの画像として読み取ります。音声トラックは使いません）のいずれかです。省略可能な `state` で、メディアに添えるテキストを加えられます。ゼロショットテストの結果は [DEMOS.md](DEMOS.md#photo-voice-and-video-results) にあります。
