@@ -67,6 +67,12 @@ and `--extra mcp` for the MCP server.
 | `--idle-unload` | `0` | Seconds without a request before the model is dropped from memory; the next request reloads it. `0` keeps it loaded. |
 | `--show-config` | off | Prints the settings in force (above) and exits without loading a model. |
 
+`python -m d1a.serving.media` has its own `--run`, `--host`, `--port` (8010), `--device` and `--idle-unload` (600), and one more:
+
+| Flag | Default | What it does |
+|---|---|---|
+| `--load-needs-gb` | `0` (always loads) | Linux only. While less memory than this (GB, `MemAvailable`) is available, a request that would load the model gets a 503 at once, with `Retry-After` and `{"paused": true, "detail": ...}`, and nothing is loaded; the playground shows it as a pause. A loaded model answers as usual. Set it on a machine shared with other large programs, to what a load takes for a moment (D1A-E4B-it QAT on a GPU that shares the machine's memory: about 30 GB, of which it keeps 16) plus what must stay free. |
+
 | Variable | Default | What it does | When to change it |
 |---|---|---|---|
 | `D1A_API_KEY` | unset (open) | Requires `Authorization: Bearer <key>` on `/v1/*` and `/metrics`. | Always when the server is reachable beyond localhost. Never commit the key. |

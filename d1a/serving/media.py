@@ -14,7 +14,8 @@ Two ways to serve it:
   copy of that prefix cache (rows_of: the same tokens and positions the packed form gives a question).
     uv run --extra serve --extra media python -m d1a.serving.media --run JohnP1/d1a-e2b --port 8010
   It starts without the model, loads it on the first request (about 20-30 s) and drops it again after --idle-unload
-  seconds without one (default 600; 0 keeps it loaded), so an idle server holds almost no memory.
+  seconds without one (default 600; 0 keeps it loaded), so an idle server holds almost no memory. A load takes more for a
+  moment than the model keeps: with --load-needs-gb N, a request that would load it while less is available gets a 503 at once.
 """
 import argparse, base64, copy, functools, gc, io, logging, sys, threading, time
 from contextlib import contextmanager
@@ -23,6 +24,7 @@ import torch
 from safetensors import safe_open
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from typing import Literal
 from d1a.core.settings import get as setting
@@ -397,6 +399,30 @@ class OnDemand:
         if self.idle_s > 0: threading.Thread(target=loop, daemon=True).start()
 
 
+class LowMemory(RuntimeError):
+    """Too little memory is available to load the model now."""
+
+
+# "paused": the playground shows this 503 as a pause, not as a fault
+PAUSED = {"paused": True, "detail": "Photo, voice and video are paused while this machine is short of memory. Text requests still work."}
+
+
+def available_gb(meminfo="/proc/meminfo"):
+    """The memory Linux can give a program without swapping, in GiB (the machine's, also inside a container); None elsewhere."""
+    try: return next(int(line.split()[1]) for line in Path(meminfo).read_text(encoding="utf-8").splitlines() if line.startswith("MemAvailable:")) / 2**20
+    except (OSError, StopIteration): return None
+
+
+def with_room(load, need_gb):
+    """`load`, refusing with LowMemory while less than need_gb is available. OnDemand calls it only when no model is loaded."""
+    def checked():
+        if (free := available_gb()) is None or free < need_gb:
+            print(f"model not loaded: {'unknown' if free is None else f'{free:.1f}'} GB available, a load needs {need_gb:g}", flush=True)
+            raise LowMemory
+        return load()
+    return checked if need_gb > 0 else load
+
+
 app = FastAPI(title="d1a-media")
 app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in setting("D1A_CORS_ORIGINS").split(",") if o.strip()],   # as d1a.serving.serve (#320)
                    allow_methods=["*"], allow_headers=["*"])
@@ -407,6 +433,8 @@ def systemone_media(req: MediaRequest):
     try:
         with app.state.models.use() as m:
             return m.answer(req)
+    except LowMemory:
+        return JSONResponse(PAUSED, 503, {"Retry-After": "600"})
     except ValueError as e:   # undecodable base64, image or audio; too long or too large
         raise HTTPException(422, str(e))
 
@@ -426,10 +454,12 @@ def main():
     ap.add_argument("--port", type=int, default=8010)
     ap.add_argument("--device", choices=("auto", "cuda", "mps", "cpu"), default="auto")
     ap.add_argument("--idle-unload", type=int, default=600, help="seconds without a request before the model is dropped from memory; 0 keeps it loaded")
+    ap.add_argument("--load-needs-gb", type=float, default=0, help="refuse (503) a request that would load the model while less memory than this is available, in GB; Linux only; 0 always loads")
     a = ap.parse_args()
+    if a.load_needs_gb > 0 and available_gb() is None: ap.error("--load-needs-gb reads /proc/meminfo, which this system doesn't have")
     dev = default_device() if a.device == "auto" else a.device
     app.state.checkpoint = Checkpoint(a.run)   # fetches the adapter and head now, so a bad --run fails at startup
-    app.state.models = OnDemand(lambda: MediaModel(a.run, dev), a.idle_unload, dev)
+    app.state.models = OnDemand(with_room(lambda: MediaModel(a.run, dev), a.load_needs_gb), a.idle_unload, dev)
     app.state.models.run_reaper()
     print(f"serving images and audio with {a.run} on {dev} at {a.host}:{a.port}; the model loads on the first request"
           + (f" and unloads after {a.idle_unload} s idle" if a.idle_unload > 0 else ""), flush=True)
