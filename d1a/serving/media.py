@@ -154,20 +154,31 @@ def video_frame_count(model, extra):
         del model.get_video_features
 
 
+def base_model(meta, dtype, device):
+    """The base with its encoders, straight onto the device: loading on the CPU and moving it holds two copies at once (15 GB
+    peak for E2B on a Mac). A run on a QAT checkpoint gets the same model with its weights not yet set: qat_weights sets
+    every one of them, so reading the base's (15 GB for E4B) would only cost time and memory."""
+    import transformers
+    how = dict(dtype=dtype, attn_implementation=attn_to_load("sdpa"), device_map=device)
+    if meta.base_ct:
+        config = transformers.AutoConfig.from_pretrained(meta.base, revision=meta.base_revision)
+        return getattr(transformers, config.architectures[0]).from_pretrained(None, config=config, state_dict={}, **how)
+    return transformers.AutoModelForImageTextToText.from_pretrained(meta.base, revision=meta.base_revision, **how)
+
+
 class MediaModel:
     """A LoRA checkpoint on a Gemma 4 base, loaded with the base's vision and audio encoders."""
 
     def __init__(self, run, device, dtype=torch.bfloat16):
         from peft import PeftModel
-        from transformers import AutoModelForImageTextToText, AutoProcessor
+        from transformers import AutoProcessor
         self.checkpoint = ck = Checkpoint(run); meta = ck.meta
         if ck.export is not None:
             raise SystemExit(f"{run}: the media server needs a LoRA checkpoint (torch), not an MLX export")
         self.device = device
         self.proc = AutoProcessor.from_pretrained(meta.base, revision=meta.base_revision)
         self.tok = self.proc.tokenizer
-        # straight onto the device: loading on the CPU and moving it holds two copies at once (15 GB peak for E2B on a Mac)
-        full = AutoModelForImageTextToText.from_pretrained(meta.base, revision=meta.base_revision, dtype=dtype, attn_implementation=attn_to_load("sdpa"), device_map=device)
+        full = base_model(meta, dtype, device)
         inner = full.model
         safe_embeddings(full)   # Gemma 4's per-layer table is past what MPS's embedding kernel indexes right (#353)
         if not (hasattr(inner, "vision_tower") and hasattr(inner, "audio_tower")):
@@ -241,7 +252,7 @@ def qat_weights(inner, path):
     -> the number of encoder tensors written."""
     load_ct_base(inner.language_model, path)
     params = {n: p for n, p in [*inner.named_parameters(), *inner.named_buffers()] if n.startswith(TOWERS)}
-    stored = {n for n in inner.state_dict() if n.startswith(TOWERS)}   # parameters and persistent buffers
+    stored = {n for n in inner.state_dict() if not n.startswith("language_model.")}   # parameters and persistent buffers; load_ct_base checks the text model's
     done = set()
     with torch.no_grad():
         for shard in weight_shards(Path(path)):
