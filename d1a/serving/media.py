@@ -403,6 +403,10 @@ class LowMemory(RuntimeError):
     """Too little memory is available to load the model now."""
 
 
+# "paused": the playground shows this 503 as a pause, not as a fault
+PAUSED = {"paused": True, "detail": "Photo, voice and video are paused while this machine is short of memory. Text requests still work."}
+
+
 def available_gb(meminfo="/proc/meminfo"):
     """The memory Linux can give a program without swapping, in GiB (the machine's, also inside a container); None elsewhere."""
     try: return next(int(line.split()[1]) for line in Path(meminfo).read_text(encoding="utf-8").splitlines() if line.startswith("MemAvailable:")) / 2**20
@@ -414,7 +418,7 @@ def with_room(load, need_gb):
     def checked():
         if (free := available_gb()) is None or free < need_gb:
             print(f"model not loaded: {'unknown' if free is None else f'{free:.1f}'} GB available, a load needs {need_gb:g}", flush=True)
-            raise LowMemory("Photo, voice and video are paused while this machine is short of memory. Text requests still work.")
+            raise LowMemory
         return load()
     return checked if need_gb > 0 else load
 
@@ -429,8 +433,8 @@ def systemone_media(req: MediaRequest):
     try:
         with app.state.models.use() as m:
             return m.answer(req)
-    except LowMemory as e:   # "paused": the playground shows it as a pause, not as a fault
-        return JSONResponse({"paused": True, "detail": str(e)}, 503, {"Retry-After": "600"})
+    except LowMemory:
+        return JSONResponse(PAUSED, 503, {"Retry-After": "600"})
     except ValueError as e:   # undecodable base64, image or audio; too long or too large
         raise HTTPException(422, str(e))
 
