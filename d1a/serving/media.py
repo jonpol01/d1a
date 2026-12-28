@@ -17,7 +17,7 @@ Two ways to serve it:
   seconds without one (default 600; 0 keeps it loaded), so an idle server holds almost no memory. A load takes more for a
   moment than the model keeps: with --load-needs-gb N, a request that would load it while less is available gets a 503 at once.
 """
-import argparse, base64, copy, functools, gc, io, logging, sys, threading, time
+import argparse, base64, copy, functools, gc, io, itertools, logging, sys, threading, time
 from contextlib import contextmanager
 from pathlib import Path
 import torch
@@ -39,6 +39,10 @@ from d1a.core.head import PointerHead
 
 SAMPLE_RATE = 16_000             # what Gemma 4's audio feature extractor expects
 MAX_AUDIO_S = 30                 # Gemma 4's audio encoder limit
+MAX_AUDIO_RATE = 384_000         # samples a second over all channels: 192 kHz stereo, or 48 kHz with 8 channels
+MAX_IMAGE_PIXELS = 64_000_000    # decoding takes about 12 bytes a pixel
+MAX_JPEG_PIXELS = 110_000_000    # a JPEG up to this is read at half its size (a phone's 108 megapixels); one saved in several scans still takes 6 bytes for each of its own pixels
+MAX_FRAME_PIXELS = 4096 * 2304   # a 4K video's frame passes; decoding takes about 7 bytes a pixel of every sampled frame
 MAX_MEDIA_BYTES = 12 * 1024 * 1024
 MAX_VIDEO_BYTES = 32 * 1024 * 1024
 MAX_VIDEO_FRAMES = 16            # sampled evenly over a clip, ~63 tokens each (Gemma 4's processor default is 32)
@@ -63,7 +67,11 @@ def decode_audio(raw):
     errors are RuntimeErrors, which would be 500s. Out of memory stays a 500."""
     import numpy as np, soundfile as sf
     try:
-        wav, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
+        with sf.SoundFile(io.BytesIO(raw)) as f:
+            sr = f.samplerate
+            if sr * f.channels > MAX_AUDIO_RATE: raise ValueError(f"audio of more than {MAX_AUDIO_RATE} samples a second, all channels together")
+            # one read, no further than a second past the limit: block after block repeats a stretch of a damaged OGG clip
+            wav = f.read((MAX_AUDIO_S + 1) * sr, dtype="float32", always_2d=True)
     except sf.SoundFileError as e:   # libsndfile's reason; str(e) also names the buffer object
         raise ValueError(f"cannot decode the audio: {getattr(e, 'error_string', None) or e}") from e
     if not len(wav): raise ValueError("the audio holds no samples")
@@ -77,15 +85,25 @@ def decode_audio(raw):
 
 def decode_video(raw, num_frames=MAX_VIDEO_FRAMES):
     """-> (frames [n, H, W, 3] uint8, transformers VideoMetadata), at most num_frames sampled evenly over the clip. The
-    frames only: Gemma 4 reads a video as timestamped images, and a clip's sound track is not used."""
-    import tempfile
-    import numpy as np
-    from transformers.video_utils import load_video
-    pick = lambda metadata, **kw: np.linspace(0, metadata.total_num_frames - 1, min(num_frames, metadata.total_num_frames), dtype=int)
-    with tempfile.NamedTemporaryFile(suffix=".video") as f:   # PyAV opens files, not bytes
-        f.write(raw); f.flush()
-        try: return load_video(f.name, backend="pyav", sample_indices_fn=pick)
-        except Exception as e: raise ValueError(f"cannot decode the video: {e}") from e
+    frames only: Gemma 4 reads a video as timestamped images, and a clip's sound track is not used. The frames are those of
+    transformers' load_video, which takes neither a pixel limit nor a WebM, whose header holds no frame count (#462)."""
+    import av, numpy as np
+    from transformers.video_utils import VideoMetadata
+
+    def within(picture):   # the header, or a frame: a clip's frames may grow past what its header says
+        if picture.width * picture.height > MAX_FRAME_PIXELS: raise ValueError(f"{picture.width} x {picture.height} pixels a frame, more than 4K")
+        return picture
+    try:
+        with av.open(io.BytesIO(raw)) as clip:
+            stream = within(clip.streams.video[0]); rate = float(stream.average_rate)
+            stream.codec_context.options = {"max_pixels": str(2 * MAX_FRAME_PIXELS)}   # no buffer for a far larger frame; twice, since decoders pad theirs
+            total = stream.frames or sum(1 for packet in clip.demux(stream) if packet.size)   # packets are counted without decoding them
+            pick = np.linspace(0, total - 1, min(num_frames, total), dtype=int)
+            clip.seek(0)
+            frames = [within(f).to_ndarray(format="rgb24") for i, f in enumerate(itertools.islice(clip.decode(stream), int(pick[-1]) + 1)) if i in pick]
+            meta = VideoMetadata(total_num_frames=total, fps=rate, duration=total / rate, video_backend="pyav", height=stream.height, width=stream.width, frames_indices=pick)
+        return np.stack(frames), meta
+    except Exception as e: raise ValueError(f"cannot decode the video: {e}") from e
 
 
 def processor_inputs(proc, media):
@@ -119,6 +137,10 @@ def decode_image(raw):
         raise
     except Exception as e:
         raise _undecodable(e) from e
+    if image.width * image.height > MAX_IMAGE_PIXELS:   # known from the header, before any pixel is decoded
+        limit = MAX_JPEG_PIXELS if image.format == "JPEG" else MAX_IMAGE_PIXELS
+        if image.width * image.height > limit: raise ValueError(f"the image has {image.width} x {image.height} pixels, more than {limit // 10**6} megapixels")
+        image.draft(None, (image.width // 2, image.height // 2))
     try:
         return ImageOps.exif_transpose(image).convert("RGB")
     except MemoryError:
