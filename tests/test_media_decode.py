@@ -128,5 +128,5 @@ def test_a_jpeg_past_the_pixel_limit_is_read_at_half_its_size(monkeypatch):
     assert np.abs(np.asarray(half, float) - np.asarray(whole, float).reshape(24, 2, 16, 2, 3).mean((1, 3))).mean() < 2
     for fmt in ("PNG", "WEBP"):
         with pytest.raises(ValueError, match="48 x 32 pixels, more than"): decode_image(picture(fmt))
-    monkeypatch.setattr("d1a.serving.media.MAX_IMAGE_PIXELS", 24 * 16 - 1)
-    with pytest.raises(ValueError, match="24 x 16 pixels, more than"): decode_image(out.getvalue())
+    monkeypatch.setattr("d1a.serving.media.MAX_JPEG_PIXELS", 48 * 32 - 1)   # by its own size, not the halved one: a progressive JPEG is held whole
+    with pytest.raises(ValueError, match="48 x 32 pixels, more than"): decode_image(out.getvalue())

@@ -38,7 +38,8 @@ from d1a.core.head import PointerHead
 SAMPLE_RATE = 16_000             # what Gemma 4's audio feature extractor expects
 MAX_AUDIO_S = 30                 # Gemma 4's audio encoder limit
 MAX_AUDIO_RATE = 384_000         # samples a second over all channels: 192 kHz stereo, or 48 kHz with 8 channels
-MAX_IMAGE_PIXELS = 64_000_000    # decoding takes about 12 bytes a pixel; a larger JPEG is read at half its size (decode_image)
+MAX_IMAGE_PIXELS = 64_000_000    # decoding takes about 12 bytes a pixel
+MAX_JPEG_PIXELS = 110_000_000    # a JPEG up to this is read at half its size (a phone's 108 megapixels); one saved in several scans still takes 6 bytes for each of its own pixels
 MAX_FRAME_PIXELS = 4096 * 2304   # a 4K video's frame passes; decoding takes about 7 bytes a pixel of every sampled frame
 MAX_MEDIA_BYTES = 12 * 1024 * 1024
 MAX_VIDEO_BYTES = 32 * 1024 * 1024
@@ -135,9 +136,9 @@ def decode_image(raw):
     except Exception as e:
         raise _undecodable(e) from e
     if image.width * image.height > MAX_IMAGE_PIXELS:   # known from the header, before any pixel is decoded
-        image.draft(None, (image.width // 2, image.height // 2))   # a JPEG is then read at half its size (a phone's 108 megapixels); a PNG or WebP cannot be
-    if image.width * image.height > MAX_IMAGE_PIXELS:
-        raise ValueError(f"the image has {image.width} x {image.height} pixels, more than {MAX_IMAGE_PIXELS // 10**6} megapixels")
+        limit = MAX_JPEG_PIXELS if image.format == "JPEG" else MAX_IMAGE_PIXELS
+        if image.width * image.height > limit: raise ValueError(f"the image has {image.width} x {image.height} pixels, more than {limit // 10**6} megapixels")
+        image.draft(None, (image.width // 2, image.height // 2))
     try:
         return ImageOps.exif_transpose(image).convert("RGB")
     except MemoryError:
