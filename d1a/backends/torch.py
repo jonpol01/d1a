@@ -329,7 +329,7 @@ class DecisionModel(nn.Module):
         """Each question's probabilities. A record that runs as rows (every record on a hybrid backbone) takes the serving
         miss path, the state once and then the question rows from its cache; forward() keeps the plain row form, which runs
         the state per question; the two agree to fp32 rounding (#77)."""
-        if self.rows_form([enc]):
+        if self.rows_form([enc]) or enc.get("media") is not None:
             return self.probs_and_prefix(enc)[0]
         return [F.softmax(z, -1).cpu() for z in self.forward(enc)]
 
@@ -353,8 +353,23 @@ class DecisionModel(nn.Module):
         Ls = enc["seg"].count(0)
         ids = torch.tensor([enc["ids"][:Ls]], device=self.device)
         pos = torch.tensor([enc["pos"][:Ls]], device=self.device)
-        out = self.lm(input_ids=ids, position_ids=pos, past_key_values=self._new_cache(), use_cache=True)
+        inputs = {"input_ids": ids} if enc.get("media") is None else self._media_inputs(ids, *enc["media"])
+        out = self.lm(**inputs, position_ids=pos, past_key_values=self._new_cache(), use_cache=True)
         return Ls, out.past_key_values, None
+
+    def _media_inputs(self, ids, at, embeds):
+        """The state pass's inputs with media soft tokens (d1a.serving.media.with_media) at the positions `at`, as transformers'
+        Gemma4Model builds them: placeholders become the pad token for the embedding and the per-layer lookup, then their
+        rows of the scaled embedding take the soft tokens. The pad id is the model's, not the tokenizer's."""
+        config = self.lm.config
+        if getattr(config, "use_bidirectional_attention", None):   # there, transformers lets a photo's tokens see each other both ways
+            raise ValueError("media need a Gemma 4 base with causal attention only")
+        at = torch.tensor(at, device=self.device)
+        ids = ids.index_fill(1, at, config.pad_token_id)
+        x = self.lm.get_input_embeddings()(ids)
+        x[0, at] = torch.as_tensor(embeds, device=self.device).to(x.dtype)
+        per_layer = {"per_layer_inputs": self.lm.get_per_layer_inputs(ids, None)} if config.hidden_size_per_layer_input else {}
+        return {"inputs_embeds": x, **per_layer}
 
     @torch.no_grad()
     def probs_and_prefix(self, enc):
@@ -366,6 +381,9 @@ class DecisionModel(nn.Module):
             # miss here is a state pass, kept as the prefix, plus the branch rows
             prefix = self.prefix(enc)
             return self._branch_rows_from_prefix(enc, prefix[1]), prefix
+        if enc.get("media") is not None:   # only the state pass reads soft tokens (prefix); the questions follow from its cache
+            prefix = self.prefix(enc)
+            return self.probs_with_prefix(enc, prefix), prefix
         ids = torch.tensor([enc["ids"]], device=self.device)
         pos = torch.tensor([enc["pos"]], device=self.device)
         out = self.lm(input_ids=ids, position_ids=pos, attention_mask=self._packed_mask([enc]), past_key_values=self._new_cache(), use_cache=True)
