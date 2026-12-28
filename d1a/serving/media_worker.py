@@ -48,20 +48,24 @@ def receive(stream, max_body):
     return header, exactly(header["bytes"])
 
 
-def rss_gb(pid):
-    """The process's resident memory; 0 when it is gone."""
+def memory_gb(pid):
+    """The process's memory, swapped-out pages included; infinite when a live process cannot be read, 0 when it is gone."""
     try:
         if sys.platform == "linux":
-            return next((int(line.split()[1]) for line in Path(f"/proc/{pid}/status").read_text().splitlines() if line.startswith("VmRSS:")), 0) / 2**20
-        return int(subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout or 0) / 2**20
-    except (OSError, ValueError): return 0
+            lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+            if any(line.startswith("State:") and line.split()[1] in "ZX" for line in lines): return 0   # ended, not yet waited for
+            return sum(int(line.split()[1]) for line in lines if line.startswith(("VmRSS:", "VmSwap:"))) / 2**20 or math.inf
+        out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout   # macOS: resident pages only
+        return int(out or 0) / 2**20
+    except (FileNotFoundError, ProcessLookupError): return 0
+    except (OSError, ValueError): return math.inf
 
 
 class MediaWorker:
     def __init__(self, folder, device="cpu", max_gb=4.0, timeout_s=30.0, start_s=120.0, idle_s=600.0, threads=4, width=None):
         """folder: the encoders (d1a.serving.media.export_media). max_gb, timeout_s: what one request may take. start_s: how long the
         process may take to load them. width: the text model's hidden size, which every soft token must have."""
-        self.command = [sys.executable, "-m", "d1a.serving.media_worker", str(folder), str(device)]
+        self.command = [sys.executable, "-m", "d1a.serving.media_worker", str(folder), str(device), str(max_gb)]
         self.max_gb, self.timeout_s, self.start_s, self.idle_s, self.threads, self.width = max_gb, timeout_s, start_s, idle_s, threads, width
         self.process, self.last, self.lock = None, 0.0, threading.Lock()   # one request at a time
 
@@ -100,7 +104,7 @@ class MediaWorker:
             end = time.monotonic() + seconds
             while not done.wait(0.05):
                 if time.monotonic() > end: killed.append(f"took longer than {seconds:g} s")
-                elif rss_gb(process.pid) > self.max_gb: killed.append(f"needed more than {self.max_gb:g} GB")
+                elif memory_gb(process.pid) > self.max_gb: killed.append(f"needed more than {self.max_gb:g} GB")
                 if killed: return process.kill()
         watcher = threading.Thread(target=watch, daemon=True); watcher.start()
         try:
@@ -132,11 +136,15 @@ class MediaWorker:
         with self.lock: self._kill()
 
 
-def main(folder, device):
+def main(folder, device, max_gb):
     """The process: one answer per request, until the server closes its input."""
     out = os.fdopen(os.dup(1), "wb"); os.dup2(2, 1)   # whatever a library prints goes to the log, not between the messages
     os.nice(10)
-    if sys.platform == "linux": Path("/proc/self/oom_score_adj").write_text("1000")   # short of memory, the kernel ends this process first
+    if sys.platform == "linux":
+        Path("/proc/self/oom_score_adj").write_text("1000")   # short of memory, the kernel ends this process first
+        if device == "cpu":   # behind the server's own watch, which looks 20 times a second: twice its limit. A GPU driver maps far more than it uses
+            import resource
+            resource.setrlimit(resource.RLIMIT_DATA, (int(2 * float(max_gb) * 2**30),) * 2)
     from d1a.serving.media import Media, MediaEncoder
     encoder = MediaEncoder(folder, device)
     send(out, {"ready": True})

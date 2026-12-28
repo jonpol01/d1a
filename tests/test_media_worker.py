@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from d1a.serving.media_worker import MediaFailed, MediaWorker
+from d1a.serving.media_worker import MediaFailed, MediaWorker, memory_gb
 
 STAND_IN = '''
 import os, sys, time, struct
@@ -79,3 +79,28 @@ def test_the_process_sees_no_keys_and_ends_with_the_server_or_when_idle(worker, 
     worker.idle_s = 0.2; good(worker); process = worker.process
     assert process.wait(10) is not None and process.poll() is not None
     good(worker)
+
+
+def test_memory_is_read_for_a_live_process_and_zero_once_it_is_gone(worker):
+    good(worker); process = worker.process
+    assert 0.001 < memory_gb(process.pid) < 1
+    worker.close(); assert memory_gb(process.pid) == 0
+
+
+def test_the_real_process_gives_the_encoders_own_tokens(tmp_path):
+    """Its own program on a tiny random model's encoders: the same bits as MediaEncoder in this process, for each kind of file,
+    and a file that does not decode is refused without ending it."""
+    import tiny_media
+    from d1a.serving.media import MediaEncoder
+    tiny_media.build(tmp_path)
+    here, worker = MediaEncoder(str(tmp_path / "media"), "cpu"), MediaWorker(tmp_path / "media", "cpu", width=32)
+    try:
+        for kind in tiny_media.FILES:
+            media = tiny_media.media(kind)
+            (ids, at, soft), (ids2, at2, soft2) = here.encode(media), worker.encode(media)
+            assert ids == ids2 and at == at2 and len(at) > 20 and np.array_equal(soft, soft2)
+        pid = worker.process.pid
+        for raw in (b"not a picture", tiny_media.photo()[:200]):
+            with pytest.raises(ValueError, match="image"): worker.encode(tiny_media.media("image", raw))
+        assert worker.process.pid == pid
+    finally: worker.close()
