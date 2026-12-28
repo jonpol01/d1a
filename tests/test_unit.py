@@ -173,6 +173,31 @@ def test_media_audio_is_mono_16k_and_bounded():
         decode_audio(wav(MAX_AUDIO_S + 1, 8_000, 1))
 
 
+def test_media_audio_reads_no_further_than_its_limit():
+    """A clip past the limit is refused from its first seconds, not after a whole decode. One within it gives the very samples
+    a whole read gives, in any format, rate and number of channels, and so does an OGG clip with a damaged stretch."""
+    sf = pytest.importorskip("soundfile")
+    import io, tracemalloc, numpy as np
+    from d1a.serving.media import MAX_AUDIO_RATE, MAX_AUDIO_S, SAMPLE_RATE, decode_audio
+    def clip(x, sr, fmt):
+        buf = io.BytesIO(); sf.write(buf, x, sr, format=fmt); return buf.getvalue()
+    long = clip(np.zeros(3600 * SAMPLE_RATE, "int16"), SAMPLE_RATE, "FLAC")
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="longer than"): decode_audio(long)
+        assert tracemalloc.get_traced_memory()[1] < 32 * 2**20
+    finally: tracemalloc.stop()
+    with pytest.raises(ValueError, match="samples a second"): decode_audio(clip(np.zeros((100, 2), "int16"), MAX_AUDIO_RATE // 2 + 1, "WAV"))
+    rng = np.random.default_rng(0)
+    noise = lambda n, channels, sr, fmt: clip(rng.uniform(-0.5, 0.5, (n, channels)).astype("float32"), sr, fmt)
+    damaged = bytearray(noise(160_000, 1, SAMPLE_RATE, "OGG")); half = len(damaged) // 2; damaged[half:half + 400] = bytes(400)
+    for raw in (noise(MAX_AUDIO_S * SAMPLE_RATE, 1, SAMPLE_RATE, "WAV"), noise(200_000, 2, 48_000, "FLAC"), noise(1_000, 2, MAX_AUDIO_RATE // 2, "WAV"),
+                noise(100_000, 2, 44_100, "OGG"), noise(1, 6, 8_000, "WAV"), bytes(damaged)):
+        whole, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True); whole = whole.mean(axis=1)
+        if sr != SAMPLE_RATE: whole = np.interp(np.linspace(0, len(whole) - 1, round(len(whole) * SAMPLE_RATE / sr)), np.arange(len(whole)), whole).astype("float32")
+        assert np.array_equal(decode_audio(raw), whole), (sr, len(whole))
+
+
 def test_media_audio_that_does_not_decode_is_a_422():
     # soundfile raises its own RuntimeError for a clip it cannot read; the endpoint answers only ValueError with a 422 (#406)
     sf = pytest.importorskip("soundfile")

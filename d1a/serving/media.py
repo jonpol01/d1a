@@ -37,6 +37,7 @@ from d1a.core.head import PointerHead
 
 SAMPLE_RATE = 16_000             # what Gemma 4's audio feature extractor expects
 MAX_AUDIO_S = 30                 # Gemma 4's audio encoder limit
+MAX_AUDIO_RATE = 384_000         # samples a second over all channels: 192 kHz stereo, or 48 kHz with 8 channels
 MAX_MEDIA_BYTES = 12 * 1024 * 1024
 MAX_VIDEO_BYTES = 32 * 1024 * 1024
 MAX_VIDEO_FRAMES = 16            # sampled evenly over a clip, ~63 tokens each (Gemma 4's processor default is 32)
@@ -61,7 +62,11 @@ def decode_audio(raw):
     errors are RuntimeErrors, which would be 500s. Out of memory stays a 500."""
     import numpy as np, soundfile as sf
     try:
-        wav, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
+        with sf.SoundFile(io.BytesIO(raw)) as f:
+            sr = f.samplerate
+            if sr * f.channels > MAX_AUDIO_RATE: raise ValueError(f"audio of more than {MAX_AUDIO_RATE} samples a second, all channels together")
+            # one read, no further than a second past the limit: block after block repeats a stretch of a damaged OGG clip
+            wav = f.read((MAX_AUDIO_S + 1) * sr, dtype="float32", always_2d=True)
     except sf.SoundFileError as e:   # libsndfile's reason; str(e) also names the buffer object
         raise ValueError(f"cannot decode the audio: {getattr(e, 'error_string', None) or e}") from e
     if not len(wav): raise ValueError("the audio holds no samples")
