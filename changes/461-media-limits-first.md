@@ -1,7 +1,9 @@
 ### Changed
 
-- A photo of more than 64 megapixels, a video of more than 4K a frame (4096 x 2304 pixels) and a voice clip of more than
-  384,000 samples a second over all channels get a 422 (#461).
+- A PNG or WebP photo of more than 64 megapixels gets a 422 (#461). A JPEG that large, such as a phone's 108-megapixel
+  photo, is read at half its width and height, which takes about 300 MB of memory instead of 1.2 GB.
+- A video of more than 4K a frame (4096 x 2304 pixels), 8K for example, gets a 422 (#461).
+- A voice clip of more than 384,000 samples a second over all channels gets a 422 (#461).
 
 ### Fixed
 

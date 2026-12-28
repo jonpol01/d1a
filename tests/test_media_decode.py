@@ -115,3 +115,18 @@ def test_a_photo_past_the_pixel_limit_is_refused_from_its_header(monkeypatch):
     monkeypatch.undo()
     monkeypatch.setattr("d1a.serving.media.MAX_IMAGE_PIXELS", 48 * 32)
     assert decode_image(picture("PNG")).size == (48, 32)
+
+
+def test_a_jpeg_past_the_pixel_limit_is_read_at_half_its_size(monkeypatch):
+    """A phone's 108-megapixel photo still answers, for a quarter of the memory: upright as always, and the same picture."""
+    exif, out = Image.Exif(), io.BytesIO(); exif[0x0112] = 6
+    y, x = np.mgrid[:32, :48]; Image.fromarray(np.stack([x * 5, y * 7, 200 - x - y], -1).astype(np.uint8)).save(out, "JPEG", quality=95, exif=exif.tobytes())
+    whole = decode_image(out.getvalue())
+    monkeypatch.setattr("d1a.serving.media.MAX_IMAGE_PIXELS", 48 * 32 - 1)
+    half = decode_image(out.getvalue())
+    assert whole.size == (32, 48) and half.size == (16, 24)
+    assert np.abs(np.asarray(half, float) - np.asarray(whole, float).reshape(24, 2, 16, 2, 3).mean((1, 3))).mean() < 2
+    for fmt in ("PNG", "WEBP"):
+        with pytest.raises(ValueError, match="48 x 32 pixels, more than"): decode_image(picture(fmt))
+    monkeypatch.setattr("d1a.serving.media.MAX_IMAGE_PIXELS", 24 * 16 - 1)
+    with pytest.raises(ValueError, match="24 x 16 pixels, more than"): decode_image(out.getvalue())
