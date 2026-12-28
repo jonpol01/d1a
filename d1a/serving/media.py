@@ -314,7 +314,10 @@ class MediaEncoder:
             towers.embed_audio = Gemma4MultimodalEmbedder(cfg.audio_config, cfg.text_config)
         towers.load_state_dict(load_file(f"{folder}/model.safetensors"), strict=True)
         towers.config = cfg
+        exact = {name: b for name, b in towers.named_buffers() if name.endswith("inv_freq")}   # rotary frequencies: fp32 in transformers at any dtype
         self.towers = towers.to(device, torch.bfloat16).eval()
+        for name, b in exact.items():
+            module, _, key = name.rpartition("."); setattr(towers.get_submodule(module), key, b.to(device))
         # transformers' own feature code (pooling, padding removal, projection) on the towers alone, not a copy of it
         self._image = lambda **kw: Gemma4Model.get_image_features.__wrapped__(self.towers, **kw)
         self._audio = lambda **kw: Gemma4Model.get_audio_features.__wrapped__(self.towers, **kw)
@@ -331,14 +334,14 @@ class MediaEncoder:
         if ids[:len(leading)] == leading: ids = ids[len(leading):]
         at = [i for i, t in enumerate(ids) if t in self.placeholders]
         dev = lambda k: mm[k].to(self.device)
-        with self.lock:
+        with self.lock:   # pixels go in as fp32: transformers scales them first, and only then takes them to the weights' dtype
             if media.type == "image":
-                out = self._image(pixel_values=dev("pixel_values").to(torch.bfloat16), image_position_ids=dev("image_position_ids"))
+                out = self._image(pixel_values=dev("pixel_values"), image_position_ids=dev("image_position_ids"))
                 feats = torch.cat(out.pooler_output, dim=0)
             elif media.type == "video":
                 # transformers 5.20 passes a video's frames flat and needs their count back; 5.17 neither sends nor takes it (#322)
                 frames = {"num_frames_per_video": dev("num_frames_per_video")} if "num_frames_per_video" in mm else {}
-                out = self._video(pixel_values_videos=dev("pixel_values_videos").to(torch.bfloat16), video_position_ids=dev("video_position_ids"), **frames)
+                out = self._video(pixel_values_videos=dev("pixel_values_videos"), video_position_ids=dev("video_position_ids"), **frames)
                 feats = torch.cat(out.pooler_output, dim=0)
             else:
                 out = self._audio(input_features=dev("input_features").to(torch.bfloat16), input_features_mask=dev("input_features_mask"))
