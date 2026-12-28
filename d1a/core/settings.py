@@ -37,6 +37,8 @@ SETTINGS = {s.name: s for s in (
     Setting("D1A_CHAT_CACHE_MB", "1024", "d1a.serving.serve"),
     Setting("D1A_CHAT_LOG", "1", "d1a.serving.serve"),
     Setting("D1A_CHAT_CONTEXT", "", "d1a.serving.serve"),
+    Setting("D1A_TORCH_MEDIA", None, "d1a.serving.serve"),
+    Setting("D1A_TORCH_MEDIA_NEEDS_GB", "0", "d1a.serving.serve"),
     Setting("D1A_ROUTES", None, "d1a.serving.serve"),
     Setting("D1A_EMBED_GGUF", None, "d1a.serving.serve"),
     Setting("D1A_EMBED_NAME", "text-embedding-nomic-embed-text-v1.5", "d1a.serving.serve"),

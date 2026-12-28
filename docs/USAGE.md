@@ -376,5 +376,14 @@ curl -s localhost:8009/v1/systemone/media -H 'content-type: application/json' -d
 
 `--idle-unload 600` drops the model, encoders included, after 10 minutes without a request and loads it again on the next one (2 s for D1A-E4B on an M1 Max); `GET /v1/models` answers either way and says whether it is `loaded`. With a PyTorch checkpoint (NVIDIA, CPU) run `python -m d1a.serving.media --run JohnP1/d1a-e2b --port 8010` instead: it loads the full Gemma 4 model (bf16, about 10 GB for E2B) as its own process, on the first request, and drops it after 10 idle minutes. For a run on a QAT checkpoint (`d1a-e2b-it-qat`, `d1a-e4b-it-qat`) it reads the weights from that checkpoint only, not the base's as well. On a machine shared with other large programs, `--load-needs-gb 50` refuses a request that would load the model while less than 50 GB of memory is available ([CONFIGURATION.md](CONFIGURATION.md)).
 
+A PyTorch server can also answer with the model it already holds, so that the machine loads it once. Write the encoders to a folder and name it:
+
+```bash
+python scripts/export_mlx.py --run JohnP1/d1a-e4b-it-qat --out runs/encoders --media-only
+D1A_TORCH_MEDIA=runs/encoders/media python -m d1a.serving.serve --run JohnP1/d1a-e4b-it-qat --port 8009
+```
+
+This is off by default and not yet proven on real weights ([FEATURE_TESTS.md](FEATURE_TESTS.md)).
+
 
 `type` is `image` (JPEG, PNG or WebP only: another format, or a file that does not decode, gets a 422), `audio` (WAV, FLAC or OGG, up to 30 s; any sample rate; a clip that does not decode, or holds no samples, gets a 422) or `video` (MP4, MOV or WebM, up to 32 MB: 16 frames sampled evenly, each read as a timestamped image; the sound track is not used). An optional `state` adds text next to the media. The results of the zero-shot tests are in [DEMOS.md](DEMOS.md#photo-voice-and-video-results).

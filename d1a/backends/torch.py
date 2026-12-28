@@ -367,7 +367,7 @@ class DecisionModel(nn.Module):
         at = torch.tensor(at, device=self.device)
         ids = ids.index_fill(1, at, config.pad_token_id)
         x = self.lm.get_input_embeddings()(ids)
-        x[0, at] = torch.as_tensor(embeds, device=self.device).to(x.dtype)
+        x[0, at] = torch.tensor(embeds, dtype=x.dtype, device=self.device)
         per_layer = {"per_layer_inputs": self.lm.get_per_layer_inputs(ids, None)} if config.hidden_size_per_layer_input else {}
         return {"inputs_embeds": x, **per_layer}
 

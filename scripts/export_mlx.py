@@ -20,7 +20,6 @@ photos and voice clips with this same model (POST /v1/systemone/media). Run it a
 import argparse, json, time
 
 from d1a.backends.checkpoint import Checkpoint, ct_dir
-from d1a.backends.mlx import export_mlx
 
 
 def main():
@@ -42,6 +41,7 @@ def main():
     ct_base = ct_dir(a.ct_base) if a.ct_base else None   # without it, a run trained on a QAT checkpoint (base_ct) exports on that one
     t = time.time()
     if not a.media_only:
+        from d1a.backends.mlx import export_mlx   # here: --media-only also runs where there is no MLX
         cfg = export_mlx(Checkpoint(a.run), a.out, bits=a.q_bits or None, group_size=a.q_group_size, embeddings=not a.no_quantize_embeddings,
                          per_layer_bits=a.q_per_layer_bits or None, q4_0_grid=a.q4_0, unmerged=a.unmerged, ct_base=ct_base,
                          embedding_bits=a.q_embedding_bits or None, embedding_group_size=a.q_embedding_group_size or None)

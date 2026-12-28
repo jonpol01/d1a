@@ -54,7 +54,8 @@ from d1a.learning.feedback import FeedbackLog, OutcomeCalibrator, load_rewrite
 from d1a.learning import flags, rules
 from d1a.serving import openai_compat, routes
 from d1a.agents import presets
-from d1a.serving.media import MEDIA_DIR, MediaEncoder, MediaRequest, OnDemand, with_media
+from d1a.serving.media import MEDIA_DIR, PAUSED, LowMemory, MediaEncoder, MediaRequest, OnDemand, available_gb, with_media
+from d1a.serving.media_worker import MediaFailed, MediaWorker
 from d1a.core.encoding import SERVE_MAX_BRANCH, SERVE_MAX_STATE, layout
 
 PREFIX_CACHE_SIZE = int(setting("D1A_PREFIX_CACHE"))          # states kept (KV + DeltaNet states); 0 disables
@@ -73,6 +74,10 @@ ROUTES_FILE = setting("D1A_ROUTES")                                 # set = rout
 EMBED_GGUF, EMBED_NAME = setting("D1A_EMBED_GGUF"), setting("D1A_EMBED_NAME")   # /v1/embeddings: a GGUF embedder via llama.cpp; unset = off
 API_KEY = setting("D1A_API_KEY")                                  # unset = open server; set = require Authorization: Bearer <key>, as the TypeSafe clients always send
 CORS_ORIGINS = [o.strip() for o in setting("D1A_CORS_ORIGINS").split(",") if o.strip()]   # web origins a browser may call from ("*": any); none by default, so another site open in a browser here cannot (#320)
+TORCH_MEDIA = setting("D1A_TORCH_MEDIA")                             # set = a PyTorch model answers photos, voice and video too (#460): the media/ folder scripts/export_mlx.py --media-only wrote
+TORCH_MEDIA_NEEDS_GB = float(setting("D1A_TORCH_MEDIA_NEEDS_GB"))    # refuse them (503) while less memory than this is available; 0: never
+MEDIA_MAX_STATE = 4096                                               # tokens of text beside a photo, clip or video there: decisions wait for that pass, so it stays short
+MEDIA_WAITING = 8                                                    # media requests held at once there, the one being answered included; each may hold a 43 MB body
 MAX_BATCH = 64                                                           # requests the model thread takes at once (d1a.backends.cuda_graphs splits them to fit its buffers)
 KEEP_ALIVE_S = 75                                                        # idle keep-alive; above Node's pooled-socket reuse window, so a proxy (the playground's Next.js rewrite) never reuses a socket uvicorn just closed (ECONNRESET, #42); uvicorn's default is 5
 MODEL_NAMES = ("d1a-latest",)   # what /v1/models lists; any model name is answered, so a client that sends another name (the TypeSafe SDK default, say) still works
@@ -160,6 +165,7 @@ class Server:
         self.torch_device = "cpu" if getattr(self.model, "backend", None) == "mlx" else self.device
         self.prefix_cache = PrefixCache(PREFIX_CACHE_SIZE, int(PREFIX_MIN_TOKENS) if PREFIX_MIN_TOKENS else self.model.prefix_min_tokens)
         self.queue, self.stopping = queue.Queue(), threading.Event()
+        self.media_jobs, self.media_turn, self.media_held = queue.Queue(), asyncio.Lock(), 0   # a PyTorch model's media requests (answer_media_torch)
         self.tasks = queue.Queue()   # run_task's jobs (a chat generation, #274): run between decision batches, and a chat answers decisions between its tokens (#289)
         # the model thread gives up the GIL at every CUDA sync and waits to get it back while the event loop parses and
         # answers requests; at Python's default 5 ms switch interval those waits stretched a batch's model time ~2x.
@@ -176,11 +182,12 @@ class Server:
         if self.stopping.is_set(): return
         atexit.unregister(self.close)   # the registration holds the server, and with it the model, alive
         self.stopping.set(); self.thread.join()
+        if isinstance(self.media, MediaWorker): self.media.close()
         self.media = None
         while not self.queue.empty():
             self.queue.get_nowait()[1].set_exception(RuntimeError("the server stopped")); self.queue.task_done()
-        while not self.tasks.empty():
-            self.tasks.get_nowait()[1].set_exception(RuntimeError("the server stopped"))
+        for jobs in (self.tasks, self.media_jobs):
+            while not jobs.empty(): jobs.get_nowait()[1].set_exception(RuntimeError("the server stopped"))
         sys.setswitchinterval(self.switch_interval)
 
     def submit(self, rec, media=None, use_case=None, cache=True):
@@ -225,6 +232,8 @@ class Server:
                 except Exception as e:
                     traceback.clear_frames(e.__traceback__); done.set_exception(e)
                 continue
+            if not self.media_jobs.empty():
+                with self.lock: self.media_job()
             try: batch = [self.queue.get(timeout=0.05)]
             except queue.Empty:
                 if graphs is not None and graphs.capture_due(idle=True):
@@ -257,7 +266,13 @@ class Server:
         with `lock` already held by run_task): a decision waits about one chat token, not the whole answer (#289). One
         batch per call, so a stream of decisions slows a chat but never stops it. The adapter goes on for the batch and
         back off after; mlx-lm builds the chat's next token before it yields this one and the token after once this
-        returns, both with the adapter off, so the chat's numbers do not change."""
+        returns, both with the adapter off, so the chat's numbers do not change. A photo, clip or video waiting for a
+        PyTorch model gets its turn here too (media_job)."""
+        self.answer_waiting()
+        if not self.media_jobs.empty(): self.media_job()
+
+    def answer_waiting(self):
+        """One batch of the decisions waiting now, on the model thread with `lock` held."""
         batch = []
         while len(batch) < MAX_BATCH:
             try: batch.append(self.queue.get_nowait())
@@ -270,6 +285,38 @@ class Server:
             traceback.clear_frames(e.__traceback__)
             results = [e] * len(batch)
         self._answer(batch, results)
+
+    def media_job(self):
+        """Run the media request that is waiting (media_pass), on the model thread with `lock` held. Its error is its own."""
+        fn, done = self.media_jobs.get_nowait()
+        try:
+            with self.model.adapter(True): done.set_result(fn())
+        except Exception as e:
+            traceback.clear_frames(e.__traceback__); done.set_exception(e)
+            if out_of_memory(e): empty_cache(self.torch_device)
+
+    def media_pass(self, media, use_case=None):
+        """-> run(rec) -> (probabilities, stats): a record's questions about one photo, clip or video (MediaWorker.encode's
+        output) on a PyTorch model (#460). Each pass is a job of its own on the model thread, never in a batch of decisions
+        and never in their prefix cache. The decisions waiting go first, before the state and again before the questions. The
+        state with the media runs once, also when ask_if asks in several passes."""
+        kept = []
+
+        def run(rec):
+            try: enc = with_media(self.model.encode(self.tok, rec, max_state=MEDIA_MAX_STATE, max_branch=SERVE_MAX_BRANCH, strict=True), len(layout(self.tok)[0]) + 1, *media)
+            except ValueError as e: raise HTTPException(422, str(e))
+            if use_case is not None: enc["use_case"] = use_case
+
+            def job():
+                seconds = 0.0
+                for step in ([] if kept else [lambda: kept.append(self.model.prefix(enc))]) + [lambda: self.model.probs_with_prefix(enc, kept[0])]:
+                    for _ in range(-(-self.queue.qsize() // MAX_BATCH)): self.answer_waiting()
+                    t = time.perf_counter(); out = step(); sync(self.torch_device); seconds += time.perf_counter() - t
+                return [p.tolist() for p in out], {"tokens": len(enc["ids"]), "state_tokens": enc["seg"].count(0), "latency_ms": round(seconds * 1000, 1), "prefix_cache_hit": False}
+            if self.stopping.is_set(): raise HTTPException(503, "the server is stopping")
+            done = Future(); self.media_jobs.put((job, done))
+            return done.result()
+        return run
 
     def _run(self, encs):
         """One batch through model.probs_batch, with the prefix cache. -> per request (probs, stats). A pass out of device
@@ -331,6 +378,10 @@ class Server:
     def media_encoder(self):
         """Gemma 4's vision and audio encoders for this model, loaded on the first photo or voice request: the export's
         media/ folder, fetched from the Hub then if the run is a Hub id."""
+        if self.model.backend == "torch" and TORCH_MEDIA:   # a process of its own: a bad file must not reach this one
+            with self.media_lock:
+                if self.media is None: self.media = MediaWorker(TORCH_MEDIA, width=self.model.lm.config.hidden_size)
+                return self.media
         if self.model.backend != "mlx":
             raise HTTPException(501, "photos and voice run on an MLX export here; for a torch checkpoint use python -m d1a.serving.media")
         with self.media_lock:
@@ -345,9 +396,32 @@ class Server:
                 self.media = MediaEncoder(str(folder), self.device)
             return self.media
 
+    async def answer_media_torch(self, req, log=True, audit=False):
+        """answer_media_async() for a PyTorch model (#460): one request at a time, and a few waiting, so photos never use up
+        the threads and the memory that text requests need."""
+        if self.media_held >= MEDIA_WAITING: raise HTTPException(503, "too many photo, voice and video requests are waiting", {"Retry-After": "10"})
+        self.media_held += 1
+        try:
+            async with self.media_turn: return await asyncio.to_thread(self._answer_media_torch, req, log, audit)
+        finally: self.media_held -= 1
+
+    def _answer_media_torch(self, req, log, audit):
+        if TORCH_MEDIA_NEEDS_GB > 0 and ((free := available_gb()) is None or free < TORCH_MEDIA_NEEDS_GB):
+            print(f"media request refused: {'unknown' if free is None else f'{free:.1f}'} GB available, D1A_TORCH_MEDIA_NEEDS_GB is {TORCH_MEDIA_NEEDS_GB:g}", flush=True)
+            raise LowMemory
+        try: media = self.media_encoder().encode(req.media)
+        except ValueError as e: raise HTTPException(422, str(e))
+        except MediaFailed as e:
+            print(e, flush=True); raise HTTPException(503, str(e), {"Retry-After": "10"})
+        run, media_sha256 = self.media_pass(media, req.use_case), hashlib.sha256(base64.b64decode(req.media.data)).hexdigest() if audit else None
+        if conditional(req): return self._in_passes(req, log, run, audit, media_sha256)
+        rec, meta = to_record(prepare(req)); ps, m = run(rec)
+        return self._body(req, meta, ps, m, log=log, audit={"state": rec["state"], "passes": [m], "media_sha256": media_sha256} if audit else None)
+
     async def answer_media_async(self, req, log=True, audit=False):
         """answer_async() for a request with a photo or a voice clip: the encoders run on this request's thread, the
         language model on the model thread as for any request."""
+        if self.model.backend == "torch" and TORCH_MEDIA: return await self.answer_media_torch(req, log, audit)
         rec, meta = to_record(prepare(req))
         try: media = await asyncio.to_thread(lambda: self.media_encoder().encode(req.media))
         except ValueError as e: raise HTTPException(422, str(e))
@@ -577,7 +651,8 @@ async def systemone_media(req: MediaRequest, request: Request):
     """/v1/systemone with a photo, a voice clip or a video (d1a.serving.media.MediaRequest), answered by the same model."""
     request.state.use_case = req.use_case
     async with server_async() as s:
-        return await s.answer_media_async(req, logged(request), audited(request))
+        try: return await s.answer_media_async(req, logged(request), audited(request))
+        except LowMemory: return JSONResponse(PAUSED, 503, {"Retry-After": "600"})
 
 
 def chat_model_dir(s):

@@ -52,7 +52,7 @@ def memory_gb(pid):
     """The process's memory, swapped-out pages included; infinite when a live process cannot be read, 0 when it is gone."""
     try:
         if sys.platform == "linux":
-            lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+            lines = Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines()
             if any(line.startswith("State:") and line.split()[1] in "ZX" for line in lines): return 0   # ended, not yet waited for
             return sum(int(line.split()[1]) for line in lines if line.startswith(("VmRSS:", "VmSwap:"))) / 2**20 or math.inf
         out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout   # macOS: resident pages only
@@ -141,7 +141,7 @@ def main(folder, device, max_gb):
     out = os.fdopen(os.dup(1), "wb"); os.dup2(2, 1)   # whatever a library prints goes to the log, not between the messages
     os.nice(10)
     if sys.platform == "linux":
-        Path("/proc/self/oom_score_adj").write_text("1000")   # short of memory, the kernel ends this process first
+        Path("/proc/self/oom_score_adj").write_text("1000", encoding="utf-8")   # short of memory, the kernel ends this process first
         if device == "cpu":   # behind the server's own watch, which looks 20 times a second: twice its limit. A GPU driver maps far more than it uses
             import resource
             resource.setrlimit(resource.RLIMIT_DATA, (int(2 * float(max_gb) * 2**30),) * 2)
