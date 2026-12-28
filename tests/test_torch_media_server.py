@@ -110,21 +110,33 @@ def test_text_goes_on_whatever_a_file_does(run, served, monkeypatch, what):
     assert s.media.process is None   # ended, and its memory with it
 
 
-def test_waiting_text_goes_before_the_media_pass(run, served):
-    """Decisions that arrive while a media request holds the model are answered before its next step."""
-    url, s = served(TORCH_MEDIA=str(run[1] / "media"))
-    order, prefix, batch = [], s.model.prefix, s.model.probs_batch
+def test_waiting_text_goes_between_the_pieces_of_a_media_pass(run, served, monkeypatch):
+    """However long the state and the questions about a file are, no pass takes more tokens than a piece, and the decisions
+    that arrive meanwhile are answered after the piece that runs. The answers are those of whole passes."""
     from d1a.core.api import SystemOneRequest, to_record
-    rec, _ = to_record(SystemOneRequest.model_validate(TEXT))
-    def slow(enc):
-        order.append("state"); waiting.extend(s.submit(rec) for _ in range(3)); return prefix(enc)
-    waiting = []
-    s.model.prefix = slow
-    s.model.probs_batch = lambda *a: (order.append("text"), batch(*a))[1]
-    with_prefix = s.model.probs_with_prefix
-    s.model.probs_with_prefix = lambda *a: (order.append("questions"), with_prefix(*a))[1]
-    assert post(url, "/v1/systemone/media", with_file("image")).status_code == 200
-    assert [w.result(5)[0] for w in waiting] and order == ["state", "text", "questions"]
+    from d1a.serving import serve
+    url, s = served(TORCH_MEDIA=str(run[1] / "media"))
+    many = {f"q{i}": {"type": "noul", "instructions": "a b c " * (i % 3 + 1)} for i in range(9)}
+    body = with_file("image", state="a b c " * 60, questions=many)
+    whole = post(url, "/v1/systemone/media", body).json()["answers"]
+    monkeypatch.setattr(serve, "MEDIA_PIECE", 50)
+    rec, _ = to_record(SystemOneRequest.model_validate(TEXT)); order, waiting, inside = [], [], [False]
+    lm, batch = s.model.lm.forward, s.model.probs_batch
+
+    def text(*a):
+        inside[0] = True; order.append("text")
+        try: return batch(*a)
+        finally: inside[0] = False
+
+    def media(*a, **kw):
+        if not inside[0]: order.append(kw["position_ids"].shape[1]); waiting.append(s.submit(rec))
+        return lm(*a, **kw)
+    monkeypatch.setattr(s.model, "probs_batch", text); monkeypatch.setattr(s.model.lm, "forward", media)
+    r = post(url, "/v1/systemone/media", body); assert r.status_code == 200, r.text
+    assert close(r.json()["answers"], whole) and [w.result(5)[0] for w in waiting]
+    pieces = [x for x in order if x != "text"]
+    assert len(pieces) > 9 and max(pieces) <= 50
+    assert order[:2 * len(pieces) - 1:2] == pieces and set(order[1::2]) == {"text"}   # a piece, the text that came during it, a piece, ...
 
 
 def test_refusals(run, served):
@@ -132,6 +144,7 @@ def test_refusals(run, served):
     url, s = served(TORCH_MEDIA=str(run[1] / "media"))
     assert post(url, "/v1/systemone/media", with_file("image", b"not a picture")).status_code == 422
     r = post(url, "/v1/systemone/media", with_file("image", state="a b " * serve.MEDIA_MAX_STATE)); assert r.status_code == 422, r.text
+    r = post(url, "/v1/systemone/media", with_file("image", questions={"q": {"type": "noul", "instructions": "a b " * serve.MEDIA_MAX_QUESTION}})); assert r.status_code == 422 and "question 1 has" in r.text
     async def many():
         async with httpx.AsyncClient(timeout=60) as c: return await asyncio.gather(*(c.post(url + "/v1/systemone/media", json=with_file("image")) for _ in range(serve.MEDIA_WAITING + 4)))
     codes = [r.status_code for r in asyncio.run(many())]

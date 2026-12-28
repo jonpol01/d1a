@@ -38,7 +38,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from d1a.core.settings import get as setting
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import Future
 import torch
 from dataclasses import dataclass, field, replace
@@ -76,7 +76,9 @@ API_KEY = setting("D1A_API_KEY")                                  # unset = open
 CORS_ORIGINS = [o.strip() for o in setting("D1A_CORS_ORIGINS").split(",") if o.strip()]   # web origins a browser may call from ("*": any); none by default, so another site open in a browser here cannot (#320)
 TORCH_MEDIA = setting("D1A_TORCH_MEDIA")                             # set = a PyTorch model answers photos, voice and video too (#460): the media/ folder scripts/export_mlx.py --media-only wrote
 TORCH_MEDIA_NEEDS_GB = float(setting("D1A_TORCH_MEDIA_NEEDS_GB"))    # refuse them (503) while less memory than this is available; 0: never
-MEDIA_MAX_STATE = 4096                                               # tokens of text beside a photo, clip or video there: decisions wait for that pass, so it stays short
+MEDIA_MAX_STATE = 2048                                               # tokens of text beside a photo, clip or video there
+MEDIA_MAX_QUESTION = 1024                                            # tokens of one question about it; it runs in one pass, which decisions wait for
+MEDIA_PIECE = 512                                                    # tokens a pass of it takes at a time, with the waiting decisions in between: 0.15-0.3 s on D1A-E4B (bf16, DGX-class GPU)
 MEDIA_WAITING = 8                                                    # media requests held at once there, the one being answered included; each may hold a 43 MB body
 MAX_BATCH = 64                                                           # requests the model thread takes at once (d1a.backends.cuda_graphs splits them to fit its buffers)
 KEEP_ALIVE_S = 75                                                        # idle keep-alive; above Node's pooled-socket reuse window, so a proxy (the playground's Next.js rewrite) never reuses a socket uvicorn just closed (ECONNRESET, #42); uvicorn's default is 5
@@ -297,22 +299,37 @@ class Server:
 
     def media_pass(self, media, use_case=None):
         """-> run(rec) -> (probabilities, stats): a record's questions about one photo, clip or video (MediaWorker.encode's
-        output) on a PyTorch model (#460). Each pass is a job of its own on the model thread, never in a batch of decisions
-        and never in their prefix cache. The decisions waiting go first, before the state and again before the questions. The
-        state with the media runs once, also when ask_if asks in several passes."""
-        kept = []
+        output) on a PyTorch model (#460), as a job of its own on the model thread, never in a batch of decisions and never
+        in their prefix cache. It runs in pieces of MEDIA_PIECE tokens, the state's and then the questions', and the decisions
+        waiting go before each. The state with the media runs once, also when ask_if asks in several passes."""
+        kept, at = [], len(layout(self.tok)[0]) + 1
+
+        def packed(rec):
+            enc = with_media(self.model.encode(self.tok, rec, max_state=MEDIA_MAX_STATE, max_branch=SERVE_MAX_BRANCH, strict=True), at, *media)
+            return enc if use_case is None else {**enc, "use_case": use_case}
 
         def run(rec):
-            try: enc = with_media(self.model.encode(self.tok, rec, max_state=MEDIA_MAX_STATE, max_branch=SERVE_MAX_BRANCH, strict=True), len(layout(self.tok)[0]) + 1, *media)
+            try: enc = packed(rec)
             except ValueError as e: raise HTTPException(422, str(e))
-            if use_case is not None: enc["use_case"] = use_case
+            sizes, groups = Counter(enc["seg"]), []
+            for k, q in enumerate(rec["questions"], 1):
+                if sizes[k] > MEDIA_MAX_QUESTION: raise HTTPException(422, f"question {k} has {sizes[k]} tokens, more than the {MEDIA_MAX_QUESTION} a question about a photo, clip or video may have")
+                if not groups or groups[-1][0] + sizes[k] > MEDIA_PIECE: groups.append([0, []])
+                groups[-1][0] += sizes[k]; groups[-1][1].append(q)
+            encs = [enc] if len(groups) == 1 else [packed({**rec, "questions": qs}) for _, qs in groups]
 
             def job():
-                seconds = 0.0
-                for step in ([] if kept else [lambda: kept.append(self.model.prefix(enc))]) + [lambda: self.model.probs_with_prefix(enc, kept[0])]:
+                ps, waited = [], 0.0
+
+                def let_text_go():
+                    nonlocal waited
+                    sync(self.torch_device); t = time.perf_counter()
                     for _ in range(-(-self.queue.qsize() // MAX_BATCH)): self.answer_waiting()
-                    t = time.perf_counter(); out = step(); sync(self.torch_device); seconds += time.perf_counter() - t
-                return [p.tolist() for p in out], {"tokens": len(enc["ids"]), "state_tokens": enc["seg"].count(0), "latency_ms": round(seconds * 1000, 1), "prefix_cache_hit": False}
+                    waited += time.perf_counter() - t
+                started = time.perf_counter()
+                if not kept: let_text_go(); kept.append(self.model.prefix(enc, MEDIA_PIECE, let_text_go))
+                for e in encs: let_text_go(); ps += [p.tolist() for p in self.model.probs_with_prefix(e, kept[0])]
+                return ps, {"tokens": len(enc["ids"]), "state_tokens": sizes[0], "latency_ms": round((time.perf_counter() - started - waited) * 1000, 1), "prefix_cache_hit": False}
             if self.stopping.is_set(): raise HTTPException(503, "the server is stopping")
             done = Future(); self.media_jobs.put((job, done))
             return done.result()

@@ -57,6 +57,7 @@ def test_media_answers_are_transformers_own(tiny, kind, lora):
     model = DecisionModel(str(folder), tok, "cpu", lora=lora).eval()   # a fresh adapter adds nothing, so both have the base's answers
     inputs, ids, soft = media(inner, kind)
     enc = model.encode(tok, RECORD)
+    text = enc
     assert not {IMAGE, VIDEO, AUDIO} & set(enc["ids"])
     at = [i for i, t in enumerate(ids) if t in (IMAGE, VIDEO, AUDIO)]
     enc = with_media(enc, len(layout(tok)[0]) + 1, ids, at, soft.numpy())
@@ -66,6 +67,11 @@ def test_media_answers_are_transformers_own(tiny, kind, lora):
         h = inner(input_ids=torch.tensor([state + r["ids"]]), **inputs).last_hidden_state[0][len(state):]
         want.append(torch.softmax(model.head(h[r["decide"]], h[torch.tensor(r["opts"])]), -1))
     got = {"probs": model.probs(enc), "probs_and_prefix": model.probs_and_prefix(enc)[0], "probs_batch": model.probs_batch([enc], [None], [False])[0][0]}
+    calls = []
+    for piece in (7, 64):   # the state in pieces, with other work on the same model in between
+        prefix = model.prefix(enc, piece, lambda: calls.append(model.probs(text)))
+        got[f"pieces of {piece}"] = model.probs_with_prefix(enc, prefix)
+        assert prefix[0] == len(state) and len(calls) == -(-len(state) // piece) - 1; calls.clear()
     for path, ps in got.items():
         assert [len(p) for p in ps] == [2, 3]
         for p, w in zip(ps, want): torch.testing.assert_close(p, w, atol=2e-6, rtol=0, msg=lambda m: f"{path}: {m}")

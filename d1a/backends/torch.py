@@ -346,16 +346,21 @@ class DecisionModel(nn.Module):
         return list(torch.cat(ps).cpu().split([len(p) for p in ps]))   # one device sync per request, not per question
 
     @torch.no_grad()
-    def prefix(self, enc):
+    def prefix(self, enc, piece=None, between=None):
         """Run the state alone. -> (state tokens, its cache, None). The third slot held the state's hidden states, but no
         readout ever reads a state position (every decide and option token is in a branch), so a prefix keeps only its
-        cache, as the graphed prefixes do: 6 KiB per cached state token less on E2B (384 MiB at the 64k-token cache)."""
+        cache, as the graphed prefixes do: 6 KiB per cached state token less on E2B (384 MiB at the 64k-token cache).
+        piece: run it that many tokens at a time and call between() after each but the last, so other work need not wait
+        for the whole state (a server's photo requests, #460)."""
         Ls = enc["seg"].count(0)
         ids = torch.tensor([enc["ids"][:Ls]], device=self.device)
         pos = torch.tensor([enc["pos"][:Ls]], device=self.device)
         inputs = {"input_ids": ids} if enc.get("media") is None else self._media_inputs(ids, *enc["media"])
-        out = self.lm(**inputs, position_ids=pos, past_key_values=self._new_cache(), use_cache=True)
-        return Ls, out.past_key_values, None
+        cache, piece = self._new_cache(), piece or Ls
+        for a in range(0, Ls, piece):
+            if a and between: between()
+            cache = self.lm(**{k: v[:, a:a + piece] for k, v in inputs.items()}, position_ids=pos[:, a:a + piece], past_key_values=cache, use_cache=True).past_key_values
+        return Ls, cache, None
 
     def _media_inputs(self, ids, at, embeds):
         """The state pass's inputs with media soft tokens (d1a.serving.media.with_media) at the positions `at`, as transformers'
