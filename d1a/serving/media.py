@@ -16,7 +16,7 @@ Two ways to serve it:
   It starts without the model, loads it on the first request (about 20-30 s) and drops it again after --idle-unload
   seconds without one (default 600; 0 keeps it loaded), so an idle server holds almost no memory.
 """
-import argparse, base64, copy, functools, gc, io, logging, sys, threading, time
+import argparse, base64, copy, functools, gc, io, itertools, logging, sys, threading, time
 from contextlib import contextmanager
 from pathlib import Path
 import torch
@@ -82,17 +82,25 @@ def decode_audio(raw):
 
 def decode_video(raw, num_frames=MAX_VIDEO_FRAMES):
     """-> (frames [n, H, W, 3] uint8, transformers VideoMetadata), at most num_frames sampled evenly over the clip. The
-    frames only: Gemma 4 reads a video as timestamped images, and a clip's sound track is not used."""
-    import tempfile
-    import numpy as np
-    from transformers.video_utils import load_video
-    def pick(metadata, **kw):   # load_video calls it with what the header says, before it decodes a frame
-        if metadata.width * metadata.height > MAX_FRAME_PIXELS: raise ValueError(f"{metadata.width} x {metadata.height} pixels a frame, more than 4K")
-        return np.linspace(0, metadata.total_num_frames - 1, min(num_frames, metadata.total_num_frames), dtype=int)
-    with tempfile.NamedTemporaryFile(suffix=".video") as f:   # PyAV opens files, not bytes
-        f.write(raw); f.flush()
-        try: return load_video(f.name, backend="pyav", sample_indices_fn=pick)
-        except Exception as e: raise ValueError(f"cannot decode the video: {e}") from e
+    frames only: Gemma 4 reads a video as timestamped images, and a clip's sound track is not used. The frames are those of
+    transformers' load_video, which takes neither a pixel limit nor a WebM, whose header holds no frame count (#462)."""
+    import av, numpy as np
+    from transformers.video_utils import VideoMetadata
+
+    def within(picture):   # the header, or a frame: a clip's frames may grow past what its header says
+        if picture.width * picture.height > MAX_FRAME_PIXELS: raise ValueError(f"{picture.width} x {picture.height} pixels a frame, more than 4K")
+        return picture
+    try:
+        with av.open(io.BytesIO(raw)) as clip:
+            stream = within(clip.streams.video[0]); rate = float(stream.average_rate)
+            stream.codec_context.options = {"max_pixels": str(2 * MAX_FRAME_PIXELS)}   # no buffer for a far larger frame; twice, since decoders pad theirs
+            total = stream.frames or sum(1 for packet in clip.demux(stream) if packet.size)   # packets are counted without decoding them
+            pick = np.linspace(0, total - 1, min(num_frames, total), dtype=int)
+            clip.seek(0)
+            frames = [within(f).to_ndarray(format="rgb24") for i, f in enumerate(itertools.islice(clip.decode(stream), int(pick[-1]) + 1)) if i in pick]
+            meta = VideoMetadata(total_num_frames=total, fps=rate, duration=total / rate, video_backend="pyav", height=stream.height, width=stream.width, frames_indices=pick)
+        return np.stack(frames), meta
+    except Exception as e: raise ValueError(f"cannot decode the video: {e}") from e
 
 
 def processor_inputs(proc, media):

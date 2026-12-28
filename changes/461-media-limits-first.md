@@ -7,3 +7,4 @@
 
 - Photos, voice clips and videos are measured before they are decoded, so a file past a limit is refused at once (#461). A
   voice clip past 30 s was decoded completely first.
+- WebM videos are answered; they got a 422, since their header holds no frame count (#462).

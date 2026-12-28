@@ -260,36 +260,53 @@ def test_calibration_refuses_rows_from_the_checkpoints_own_training_unless_told(
     assert read_meta(run).extra["temperature_fit"] == {"method": "manual", "reason": "copied from a pool fit"}
 
 
-def test_video_frames_are_sampled_evenly_and_never_repeated(monkeypatch):
+def test_video_frames_are_sampled_evenly_and_never_repeated(monkeypatch, tmp_path):
     # a clip becomes at most MAX_VIDEO_FRAMES frames spread over its whole length (a long clip must not be read from its
-    # start only), a short one keeps each frame once, and bytes PyAV cannot read are a 422, not a crash
+    # start only), a short one keeps each frame once, and bytes PyAV cannot read are a 422, not a crash. The frames are
+    # those of transformers' own reader; WebM, whose header holds no frame count, gives the same ones (#462)
     av = pytest.importorskip("av")
     import io
     import numpy as np
     from d1a.serving import media
     from d1a.serving.media import MAX_VIDEO_FRAMES, decode_video
+    from transformers.video_utils import load_video
 
-    def clip(n):
+    def clip(n, fmt="mp4", codec="mpeg4", size=320):
         buf = io.BytesIO()
-        with av.open(buf, "w", format="mp4") as out:
-            s = out.add_stream("mpeg4", rate=8); s.width = s.height = 32; s.pix_fmt = "yuv420p"
+        with av.open(buf, "w", format=fmt) as out:
+            s = out.add_stream(codec, rate=8); s.width = s.height = size; s.pix_fmt = "yuv420p"
             for i in range(n):
-                for packet in s.encode(av.VideoFrame.from_ndarray(np.full((32, 32, 3), i * 5, np.uint8), format="rgb24")): out.mux(packet)
+                for packet in s.encode(av.VideoFrame.from_ndarray(np.full((size, size, 3), i * 5, np.uint8), format="rgb24")): out.mux(packet)
             for packet in s.encode(): out.mux(packet)
         return buf.getvalue()
 
     frames, meta = decode_video(clip(40))
     idx = list(meta.frames_indices)
     assert len(frames) == MAX_VIDEO_FRAMES and idx[0] == 0 and idx[-1] == 39 and idx == sorted(set(idx))
+    (tmp_path / "clip.mp4").write_bytes(clip(40))
+    theirs, their_meta = load_video(str(tmp_path / "clip.mp4"), backend="pyav", sample_indices_fn=lambda metadata, **kw: np.array(idx))
+    assert np.array_equal(frames, theirs) and (meta.fps, meta.duration, meta.total_num_frames) == (their_meta.fps, their_meta.duration, their_meta.total_num_frames)
+    webm, webm_meta = decode_video(clip(40, "webm", "libvpx"))
+    assert webm.shape == frames.shape and list(webm_meta.frames_indices) == idx and webm_meta.fps == meta.fps
     frames, meta = decode_video(clip(5))
     assert len(frames) == 5 and list(meta.frames_indices) == [0, 1, 2, 3, 4]
     with pytest.raises(ValueError):
         decode_video(b"not a video")
-    monkeypatch.setattr(media, "MAX_FRAME_PIXELS", 32 * 32)
+
+    # no frame larger than the limit: neither one the header names, nor one that comes later in a clip that starts small
+    monkeypatch.setattr(media, "MAX_FRAME_PIXELS", 320 * 320)
     assert len(decode_video(clip(5))[0]) == 5
-    monkeypatch.setattr(media, "MAX_FRAME_PIXELS", 32 * 32 - 1)   # larger frames than allowed: refused from the header, no frame decoded
-    with pytest.raises(ValueError, match="32 x 32 pixels a frame"):
-        decode_video(clip(5))
+    with pytest.raises(ValueError, match="336 x 336 pixels a frame"): decode_video(clip(5, size=336))
+    def grown(size):
+        buf = io.BytesIO()
+        with av.open(io.BytesIO(clip(3, "h264", "libx264") + clip(3, "h264", "libx264", size)), format="h264") as src, av.open(buf, "w", format="mp4") as out:
+            came = src.streams.video[0]; goes = out.add_stream_from_template(came)
+            for i, packet in enumerate(p for p in src.demux(came) if p.size):
+                packet.pts = packet.dts = i; packet.time_base = came.time_base; packet.stream = goes; out.mux(packet)
+        with av.open(io.BytesIO(buf.getvalue())) as c: assert (c.streams.video[0].width, c.streams.video[0].frames) == (320, 6)
+        return buf.getvalue()
+    with pytest.raises(ValueError, match="336 x 336 pixels a frame"): decode_video(grown(336))
+    with pytest.raises(ValueError, match="avcodec"): decode_video(grown(640))   # past twice the limit, the decoder itself gives up
 
 
 def test_a_video_hands_the_encoder_its_frame_count_when_the_processor_gives_one(monkeypatch):
