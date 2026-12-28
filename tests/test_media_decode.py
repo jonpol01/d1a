@@ -102,3 +102,16 @@ def test_an_unexpected_failure_is_a_422_that_keeps_its_text_in_the_log(monkeypat
         decode_image(picture("JPEG"))
     assert str(refused.value) == "cannot decode the image"
     assert [r.exc_info[0] for r in caplog.records] == [error] and error.__name__ in caplog.text
+
+
+def test_a_photo_past_the_pixel_limit_is_refused_from_its_header(monkeypatch):
+    """A PNG of a few hundred bytes may say it is 13,000 pixels wide and high: refused before its pixels are decoded. One of
+    exactly the limit decodes."""
+    png = bytearray(picture("PNG"))
+    png[16:24] = (13_000).to_bytes(4, "big") * 2   # IHDR's width and height
+    png[29:33] = zlib.crc32(bytes(png[12:29])).to_bytes(4, "big")
+    monkeypatch.setattr(ImageOps, "exif_transpose", lambda image: pytest.fail("decoded"))
+    with pytest.raises(ValueError, match="13000 x 13000 pixels, more than 64 megapixels"): decode_image(bytes(png))
+    monkeypatch.undo()
+    monkeypatch.setattr("d1a.serving.media.MAX_IMAGE_PIXELS", 48 * 32)
+    assert decode_image(picture("PNG")).size == (48, 32)

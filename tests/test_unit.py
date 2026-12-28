@@ -260,12 +260,13 @@ def test_calibration_refuses_rows_from_the_checkpoints_own_training_unless_told(
     assert read_meta(run).extra["temperature_fit"] == {"method": "manual", "reason": "copied from a pool fit"}
 
 
-def test_video_frames_are_sampled_evenly_and_never_repeated():
+def test_video_frames_are_sampled_evenly_and_never_repeated(monkeypatch):
     # a clip becomes at most MAX_VIDEO_FRAMES frames spread over its whole length (a long clip must not be read from its
     # start only), a short one keeps each frame once, and bytes PyAV cannot read are a 422, not a crash
     av = pytest.importorskip("av")
     import io
     import numpy as np
+    from d1a.serving import media
     from d1a.serving.media import MAX_VIDEO_FRAMES, decode_video
 
     def clip(n):
@@ -284,6 +285,11 @@ def test_video_frames_are_sampled_evenly_and_never_repeated():
     assert len(frames) == 5 and list(meta.frames_indices) == [0, 1, 2, 3, 4]
     with pytest.raises(ValueError):
         decode_video(b"not a video")
+    monkeypatch.setattr(media, "MAX_FRAME_PIXELS", 32 * 32)
+    assert len(decode_video(clip(5))[0]) == 5
+    monkeypatch.setattr(media, "MAX_FRAME_PIXELS", 32 * 32 - 1)   # larger frames than allowed: refused from the header, no frame decoded
+    with pytest.raises(ValueError, match="32 x 32 pixels a frame"):
+        decode_video(clip(5))
 
 
 def test_a_video_hands_the_encoder_its_frame_count_when_the_processor_gives_one(monkeypatch):

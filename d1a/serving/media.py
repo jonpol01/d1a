@@ -38,6 +38,8 @@ from d1a.core.head import PointerHead
 SAMPLE_RATE = 16_000             # what Gemma 4's audio feature extractor expects
 MAX_AUDIO_S = 30                 # Gemma 4's audio encoder limit
 MAX_AUDIO_RATE = 384_000         # samples a second over all channels: 192 kHz stereo, or 48 kHz with 8 channels
+MAX_IMAGE_PIXELS = 64_000_000    # a phone's 50-megapixel photo passes; decoding takes about 12 bytes a pixel
+MAX_FRAME_PIXELS = 4096 * 2304   # a 4K video's frame passes; decoding takes about 7 bytes a pixel of every sampled frame
 MAX_MEDIA_BYTES = 12 * 1024 * 1024
 MAX_VIDEO_BYTES = 32 * 1024 * 1024
 MAX_VIDEO_FRAMES = 16            # sampled evenly over a clip, ~63 tokens each (Gemma 4's processor default is 32)
@@ -84,7 +86,9 @@ def decode_video(raw, num_frames=MAX_VIDEO_FRAMES):
     import tempfile
     import numpy as np
     from transformers.video_utils import load_video
-    pick = lambda metadata, **kw: np.linspace(0, metadata.total_num_frames - 1, min(num_frames, metadata.total_num_frames), dtype=int)
+    def pick(metadata, **kw):   # load_video calls it with what the header says, before it decodes a frame
+        if metadata.width * metadata.height > MAX_FRAME_PIXELS: raise ValueError(f"{metadata.width} x {metadata.height} pixels a frame, more than 4K")
+        return np.linspace(0, metadata.total_num_frames - 1, min(num_frames, metadata.total_num_frames), dtype=int)
     with tempfile.NamedTemporaryFile(suffix=".video") as f:   # PyAV opens files, not bytes
         f.write(raw); f.flush()
         try: return load_video(f.name, backend="pyav", sample_indices_fn=pick)
@@ -122,6 +126,8 @@ def decode_image(raw):
         raise
     except Exception as e:
         raise _undecodable(e) from e
+    if image.width * image.height > MAX_IMAGE_PIXELS:   # known from the header, before any pixel is decoded
+        raise ValueError(f"the image has {image.width} x {image.height} pixels, more than {MAX_IMAGE_PIXELS // 10**6} megapixels")
     try:
         return ImageOps.exif_transpose(image).convert("RGB")
     except MemoryError:
