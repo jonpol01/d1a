@@ -47,6 +47,23 @@ def test_greedy_chat_text_is_the_bases_own_generation(loaded):
     assert steps[-1][1:] == (12, "length")
 
 
+def test_after_a_tools_result_the_first_token_does_not_end_the_turn(loaded, monkeypatch):
+    """Gemma 4 often ended its turn right after a tool's result: an empty answer (#314). The model's own first choice is
+    made the end token here: after a tool's result it says something else, after a user's message it may still end."""
+    from d1a.serving import openai_compat
+    tok, model = loaded
+    monkeypatch.setattr(tok, "chat_template", "{% for m in messages %}{{ m['content'] }}{% endfor %}", raising=False)
+    with model.adapter(False), torch.no_grad():
+        ids = tok("How full is the disk? 52%", return_tensors="pt").input_ids
+        first = int(openai_compat.next_logits(model.lm, model.lm(input_ids=ids).last_hidden_state[0, -1]).argmax())
+    monkeypatch.setattr(openai_compat, "eos_ids", lambda *_: {first})
+    def tokens(role, **sampling):
+        messages = [{"role": "user", "content": "How full is the disk? "}, {"role": role, "content": "52%"}]
+        return openai_compat.generate_chat(model, tok, openai_compat.ChatRequest(messages=messages, max_tokens=3, **sampling), context=1000)["usage"]["completion_tokens"]
+    assert tokens("user", temperature=0.0) == 0
+    assert tokens("tool", temperature=0.0) > 0 and tokens("tool", temperature=1.0, top_p=0.5) > 0
+
+
 def test_the_logits_are_gemma4s_own_generation_head_with_its_soft_cap():
     from transformers import AutoConfig, AutoModelForCausalLM
     from d1a.serving.openai_compat import next_logits

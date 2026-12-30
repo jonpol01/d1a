@@ -413,6 +413,27 @@ def test_an_agents_step_after_a_tool_call_answers_and_reuses_the_prompt_cache(ch
 
 
 @needs_mlx
+def test_after_a_tools_result_the_first_token_does_not_end_the_turn(checkpoint, tmp_path, monkeypatch):
+    """tests/test_torch_chat.py's test of the same name, on MLX (#314)."""
+    import mlx.core as mx
+    from d1a.backends.checkpoint import Checkpoint, LoadOptions, load
+    from d1a.backends.mlx import export_mlx
+    from d1a.serving import openai_compat
+    run = tmp_path / "unmerged"
+    export_mlx(Checkpoint(checkpoint), run, unmerged=True)
+    (run / "chat_template.jinja").write_text("{% for m in messages %}{{ m['content'] }}{% endfor %}", encoding="utf-8")
+    tok, model = load(str(run), "mps", LoadOptions(backend="mlx"))
+    with model.adapter(False):
+        first = int(mx.argmax(model.lm(mx.array(tok.encode("How full is the disk? 52%"))[None])[0, -1]))
+    monkeypatch.setattr(openai_compat, "eos_ids", lambda *_: {first})
+    def tokens(role, **sampling):
+        messages = [{"role": "user", "content": "How full is the disk? "}, {"role": role, "content": "52%"}]
+        return openai_compat.generate_chat(model, tok, openai_compat.ChatRequest(messages=messages, max_tokens=3, **sampling), run)["usage"]["completion_tokens"]
+    assert tokens("user", temperature=0.0) == 0
+    assert tokens("tool", temperature=0.0) > 0 and tokens("tool", temperature=1.0, top_p=0.5) > 0
+
+
+@needs_mlx
 def test_an_empty_chat_answer_logs_its_context_without_text(checkpoint, tmp_path, monkeypatch, caplog):
     """generate_chat's log line for an answer with no text and no tool call ends with the roles before it; one cut off by
     max_tokens before any text says that instead (#314); any other answer's line is unchanged. No message text reaches the

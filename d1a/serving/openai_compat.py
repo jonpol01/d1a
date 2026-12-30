@@ -316,13 +316,14 @@ class PromptCache:
         self.lru.insert_cache("chat", list(ids), copy.deepcopy(cache), cache_type=kind)
 
 
-def pieces(lm, tokenizer, prompt, limit, sampler, between=None, cache=None, stats=None, system=None):
+def pieces(lm, tokenizer, prompt, limit, sampler, between=None, cache=None, stats=None, system=None, answer=False):
     """mlx-lm's stream_generate loop (the same prompt encoding, end-of-turn check and streaming detokenizer) without its
     wired-memory context, which needs the Metal device and fails on the CPU one CI runs MLX on. between, if given, is
     called between the prompt's prefill chunks (PREFILL_STEP tokens each, mlx-lm's own chunking, so the chat's cache is
     the one an uninterrupted prefill builds): a decision waits for one chunk of a long prompt, not all of it (#290).
     cache, a PromptCache, supplies the prompt's longest kept prefix and keeps this prompt, and its system prompt (system:
-    the prompt's start that renders it); stats["cached"] is set to the prompt tokens it supplied. -> (new text, tokens so far, None | "stop" | "length") per step; the last step names the
+    the prompt's start that renders it); stats["cached"] is set to the prompt tokens it supplied. answer: the first token
+    may not end the turn. -> (new text, tokens so far, None | "stop" | "length") per step; the last step names the
     finish."""
     import mlx.core as mx
     from mlx_lm.generate import generate_step, generation_stream
@@ -357,7 +358,12 @@ def pieces(lm, tokenizer, prompt, limit, sampler, between=None, cache=None, stat
     detok = tokenizer.detokenizer
     detok.reset()
     n = 0
-    steps = generate_step(mx.array(rest[-1:]), lm, max_tokens=limit, sampler=sampler, prompt_cache=kv)
+    first = [list(tokenizer.eos_token_ids)] if answer else []
+    def no_end(_, logits):   # on the logits, before mlx-lm normalizes them: top_p then counts only what is left
+        if first:
+            logits[..., mx.array(first.pop())] = -mx.inf
+        return logits
+    steps = generate_step(mx.array(rest[-1:]), lm, max_tokens=limit, sampler=sampler, prompt_cache=kv, logits_processors=[no_end] if answer else None)
     for n, (token, _) in enumerate(steps):
         if token in tokenizer.eos_token_ids:
             detok.finalize(); yield detok.last_segment, n, "stop"; return
@@ -394,10 +400,10 @@ def next_logits(lm, hidden):
     return torch.tanh(logits / cap) * cap if cap else logits
 
 
-def pieces_torch(model, tok, prompt, limit, temperature, top_p, eos, between=None):
+def pieces_torch(model, tok, prompt, limit, temperature, top_p, eos, between=None, answer=False):
     """pieces for a PyTorch DecisionModel with its adapter unmerged: the prompt in PREFILL_STEP chunks with between() after
     each (a decision waits one chunk, not the whole prompt, #290), then one token per step on the model's own KV cache.
-    -> the same steps as pieces."""
+    answer: the first token may not end the turn. -> the same steps as pieces."""
     import torch
     if model.hybrid:
         raise ValueError("chat on PyTorch runs attention-only bases (Gemma 4); a hybrid base chats on MLX")
@@ -412,7 +418,10 @@ def pieces_torch(model, tok, prompt, limit, temperature, top_p, eos, between=Non
             past = res.past_key_values
             between()
         for n in range(limit):
-            token = sample(next_logits(lm, res.last_hidden_state[0, -1]), temperature, top_p)
+            logits = next_logits(lm, res.last_hidden_state[0, -1])
+            if answer and n == 0:
+                logits[list(eos)] = -torch.inf
+            token = sample(logits, temperature, top_p)
             if token in eos:
                 yield "", n, "stop"; return
             out.append(token)
@@ -440,14 +449,16 @@ def generate_chat(model, tok, req, model_dir=None, model_name="d1a", on_text=Non
     system = tok.apply_chat_template(messages[:n_system], tools=req.tools or None, tokenize=False) if 0 < n_system < len(messages) else None
     system = system if system and prompt.startswith(system) else None   # a template that renders it differently alone: no mark
     limit = completion_limit(req)
+    # after a tool's result the template leaves the model's turn open, and Gemma 4 often ends it there without a word (#314)
+    answer = messages[-1].get("role") == "tool"
     if getattr(model, "backend", None) == "torch":   # PyTorch: no mlx-lm, no prompt cache
-        steps = lambda stats: pieces_torch(model, tok, prompt, limit, req.temperature, req.top_p, eos_ids(tok, model_dir), between)
+        steps = lambda stats: pieces_torch(model, tok, prompt, limit, req.temperature, req.top_p, eos_ids(tok, model_dir), between, answer)
     else:
         from mlx_lm.sample_utils import make_sampler
         from mlx_lm.tokenizer_utils import TokenizerWrapper
         sampler = make_sampler(temp=req.temperature, top_p=req.top_p if req.top_p < 1.0 else 0.0)
         wrapper = TokenizerWrapper(tok, eos_token_ids=eos_ids(tok, model_dir))
-        steps = lambda stats: pieces(model.lm, wrapper, prompt, limit, sampler, between, cache, stats, system)
+        steps = lambda stats: pieces(model.lm, wrapper, prompt, limit, sampler, between, cache, stats, system, answer)
     stops = [s for s in ([req.stop] if isinstance(req.stop, str) else req.stop or []) if s]
     t, text, sent, finish, completion_tokens, stats = time.time(), "", 0, "length", 0, {"cached": 0}
     with model.adapter(False):
