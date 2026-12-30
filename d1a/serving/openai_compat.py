@@ -132,7 +132,15 @@ def context_length(model_dir, cap=None):
 
 def chat_messages(req):
     """The request's messages as the chat template takes them: text content, and JSON mode asked for in a system message."""
-    messages = [{**m, "content": text_of(m.get("content"))} for m in req.messages]
+    messages = []
+    for m in req.messages:
+        m = {**m, "content": text_of(m.get("content"))}
+        if m.get("tool_calls") and m["content"].strip():
+            # Gemma 4's template writes this text after the tool's result and closes the turn there, so the answer could be empty.
+            # As a message of its own, with the thought, it comes before the call in the same turn, as the model wrote it
+            messages.append({k: v for k, v in m.items() if k != "tool_calls"})
+            m = {**{k: v for k, v in m.items() if k not in ("reasoning", "reasoning_content")}, "content": ""}
+        messages.append(m)
     if req.response_format and req.response_format.get("type") == "json_object":   # no constrained decoding: ask for it
         messages = [{"role": "system", "content": "Respond with a single valid JSON object only."}] + messages
     return messages

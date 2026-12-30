@@ -296,6 +296,41 @@ class WordTok:
         return {"input_ids": text.split()}
 
 
+class GemmaTok(WordTok):
+    """Gemma 4's chat template, the parts a tool turn meets: two assistant messages in a row share one model turn, a call
+    is followed by its results, a message's text comes after both, and text after a result closes the turn."""
+    def apply_chat_template(self, messages, tools=None, tokenize=False, add_generation_prompt=True):
+        out, last, open_turn = "", None, False
+        talk = [m for m in messages if m["role"] != "tool"]
+        for i, m in enumerate(talk):
+            out += "" if m["role"] == last == "assistant" else f"<|turn>{'model' if m['role'] == 'assistant' else m['role']}\n"
+            results = [r["content"] for r in messages if r["role"] == "tool" and r["tool_call_id"] in {c["id"] for c in m.get("tool_calls") or []}]
+            out += f"<thought {m['reasoning_content']}>" if m.get("reasoning_content") else ""
+            out += "".join(f"<call {c['function']['arguments']['city']}>" for c in m.get("tool_calls") or []) + "".join(f"<result {r}>" for r in results) + m["content"]
+            open_turn = bool(results) and not m["content"] and m is talk[-1]
+            joined = m["role"] == "assistant" and i + 1 < len(talk) and talk[i + 1]["role"] == "assistant"
+            out, last = out + ("" if open_turn or joined else "<turn|>\n"), m["role"]
+        return out + ("" if open_turn else "<|turn>model\n" if not (m.get("tool_calls") and results) else "")
+
+
+def test_text_beside_a_tool_call_stays_before_the_call_and_the_turn_stays_open():
+    """An agent's assistant message often has a sentence and a tool call. Gemma 4's template writes the sentence after the
+    tool's result and ends the turn there, so the model could end at once: an empty answer."""
+    call = lambda i, city: {"id": f"c{i}", "type": "function", "function": {"name": "weather", "arguments": json.dumps({"city": city})}}
+    def prompt(*messages):
+        req = openai_compat.ChatRequest(messages=[{"role": "user", "content": "Weather?"}, *messages])
+        return GemmaTok().apply_chat_template(openai_compat.chat_messages(req)).split("Weather?<turn|>\n")[1]
+    said = lambda text, *calls: {"role": "assistant", "content": text, "tool_calls": list(calls)}
+    result = lambda i, text: {"role": "tool", "tool_call_id": f"c{i}", "content": text}
+    assert prompt(said("I look it up.", call(1, "Osaka")), result(1, "18 C")) == "<|turn>model\nI look it up.<call Osaka><result 18 C>"
+    assert prompt(said("First Osaka.", call(1, "Osaka")), result(1, "18 C"), said("Now Kobe.", call(2, "Kobe")), result(2, "17 C")) \
+        == "<|turn>model\nFirst Osaka.<call Osaka><result 18 C>Now Kobe.<call Kobe><result 17 C>"
+    assert prompt({**said("I look it up.", call(1, "Osaka")), "reasoning_content": "T"}, result(1, "18 C")) == "<|turn>model\n<thought T>I look it up.<call Osaka><result 18 C>"   # the thought once
+    for nothing in (None, "", " \n", []):   # no text beside the call: the messages reach the template as they always did
+        req = openai_compat.ChatRequest(messages=[said(nothing, call(1, "Osaka")), result(1, "18 C")])
+        assert openai_compat.chat_messages(req) == [{**m, "content": openai_compat.text_of(m["content"])} for m in req.messages]
+
+
 def test_a_prompt_past_the_models_context_is_refused_with_openais_error(tmp_path, monkeypatch):
     """A 237,592-token prompt held the model thread 16 minutes, 5 times (2026-10-21), while every other chat waited. A
     prompt whose tokens and asked-for completion exceed the context (config.json's max_position_embeddings) is refused
