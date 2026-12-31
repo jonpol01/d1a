@@ -152,17 +152,25 @@ def video_frame_count(model, extra):
         del model.get_video_features
 
 
+@functools.lru_cache(maxsize=1)
+def processor(name, revision=None):
+    """The media processor of a base or an export's media folder, read once: a server that unloads when idle builds its
+    encoders again, and each read of the processor's tokenizer stays in the process (Checkpoint.tokenizer)."""
+    from transformers import AutoProcessor
+    return AutoProcessor.from_pretrained(name, revision=revision)
+
+
 class MediaModel:
     """A LoRA checkpoint on a Gemma 4 base, loaded with the base's vision and audio encoders."""
 
     def __init__(self, run, device, dtype=torch.bfloat16):
         from peft import PeftModel
-        from transformers import AutoModelForImageTextToText, AutoProcessor
+        from transformers import AutoModelForImageTextToText
         self.checkpoint = ck = Checkpoint(run); meta = ck.meta
         if ck.export is not None:
             raise SystemExit(f"{run}: the media server needs a LoRA checkpoint (torch), not an MLX export")
         self.device = device
-        self.proc = AutoProcessor.from_pretrained(meta.base, revision=meta.base_revision)
+        self.proc = processor(meta.base, meta.base_revision)
         self.tok = self.proc.tokenizer
         # straight onto the device: loading on the CPU and moving it holds two copies at once (15 GB peak for E2B on a Mac)
         full = AutoModelForImageTextToText.from_pretrained(meta.base, revision=meta.base_revision, dtype=dtype, attn_implementation=attn_to_load("sdpa"), device_map=device)
@@ -288,11 +296,11 @@ class MediaEncoder:
 
     def __init__(self, folder, device):
         from safetensors.torch import load_file
-        from transformers import AutoConfig, AutoModel, AutoProcessor
+        from transformers import AutoConfig, AutoModel
         from transformers.initialization import no_init_weights
         from transformers.models.gemma4.modeling_gemma4 import Gemma4Model, Gemma4MultimodalEmbedder
         cfg = AutoConfig.from_pretrained(folder)
-        self.proc = AutoProcessor.from_pretrained(folder)
+        self.proc = processor(folder)
         self.tok, self.device = self.proc.tokenizer, device
         with no_init_weights():   # every weight comes from the file
             towers = torch.nn.Module()

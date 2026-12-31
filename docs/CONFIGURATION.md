@@ -64,7 +64,7 @@ and `--extra mcp` for the MCP server.
 | `--host` | `127.0.0.1` | The interface to bind. `0.0.0.0` serves beyond this machine; set `D1A_API_KEY` when you do. |
 | `--port` | `8008` | The port. The docs and the playground use 8009. |
 | `--device` | `auto` | `auto` tries cuda, then mps, then cpu, and skips a device whose test kernel fails. Name a device to insist on it. |
-| `--idle-unload` | `0` | Seconds without a request before the model is dropped from memory; the next request reloads it. `0` keeps it loaded. |
+| `--idle-unload` | `0` | Seconds without a request before the model is dropped from memory; the next request reloads it. The tokenizer stays. `0` keeps it loaded. |
 | `--show-config` | off | Prints the settings in force (above) and exits without loading a model. |
 
 | Variable | Default | What it does | When to change it |
