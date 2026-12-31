@@ -380,6 +380,32 @@ def test_idle_server_unloads_and_models_never_loads_it(monkeypatch):
     assert loaded[0]() is None   # closed and freed
 
 
+def test_reloads_after_idle_unloads_read_the_tokenizer_once(monkeypatch):
+    # each read of a large tokenizer.json stays in the process (macOS keeps the freed blocks), so a server that unloads and
+    # loads all day must not read it again: 75 reloads had grown one to 17 GB with no model in memory
+    import gc, transformers, weakref
+    from pathlib import Path
+    from d1a.backends import checkpoint
+    from d1a.serving import media, serve
+    monkeypatch.chdir(Path(__file__).resolve().parents[1])   # the fixture names its base relative to the repository
+    reads, read = [], checkpoint.load_tokenizer
+    monkeypatch.setattr(checkpoint, "load_tokenizer", lambda *a, **kw: reads.append(a) or read(*a, **kw))
+    ck, models = checkpoint.Checkpoint("tests/golden/tiny-gemma4/checkpoint"), []
+    def load():
+        tok, model = ck.load("cpu", checkpoint.LoadOptions(backend="torch"))
+        models.append(weakref.ref(model)); return serve.Server(ck, tok, model, "cpu")
+    od = media.OnDemand(load, idle_s=60, device="cpu")
+    for _ in range(3):
+        with od.use(): pass
+        assert od.reap(now=od.last + 61)
+    gc.collect()
+    assert len(models) == 3 and not any(m() for m in models) and len(reads) == 1
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", lambda *a, **kw: reads.append(a) or object())
+    media.processor.cache_clear()
+    assert media.processor("media") is media.processor("media") and len(reads) == 2   # the photo and voice encoders' own copy
+    media.processor.cache_clear()
+
+
 def test_media_span_joins_the_state_and_leaves_every_branch_as_it_was():
     # with_media: the photo's tokens go after <state>; each question's branch must be the same tokens with the same readout
     # offsets, its positions shifted by the span, and the prefix cache must not key the request by its token ids (two

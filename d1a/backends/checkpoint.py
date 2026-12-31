@@ -20,6 +20,7 @@ vendors this file next to model.py and api.py, so it imports nothing from the da
     ck.meta.use_case_temperatures                   # {use case: temperature} a request may select instead (#209)
 """
 import datetime
+import functools
 import importlib.util
 import json
 import math
@@ -477,13 +478,20 @@ class Checkpoint:
         """-> (tokenizer, model): the model in eval mode with the adapter applied and the pointer head and temperature
         loaded. A DecisionModel (torch) or an MLXDecisionModel (mlx), which share one scoring interface."""
         meta = self.meta
-        tok = self._export_tokenizer() if self.export else load_tokenizer(meta.base, revision=meta.base_revision)
+        tok = self.tokenizer
         model = self._load_mlx(tok, opts) if self.backend(device, opts) == "mlx" else self._load_torch(tok, device, opts)
         model.head.load_state_dict(meta.head)
         model.eval()
         model.head.temperature = meta.temperature if opts.temperature is None else opts.temperature
         model.head.use_case_temperatures = meta.use_case_temperatures if opts.temperature is None else {}
         return tok, model
+
+    @functools.cached_property
+    def tokenizer(self):
+        """The tokenizer of every load of this checkpoint, read once. A server that unloads when idle loads its model again
+        and again, and reading Gemma 4's 32 MB tokenizer.json each time left 0.4 GB in the process per load on macOS, whose
+        allocator keeps the freed blocks."""
+        return self._export_tokenizer() if self.export else load_tokenizer(self.meta.base, revision=self.meta.base_revision)
 
     def _export_tokenizer(self):
         """An MLX export's own tokenizer, checked against the token layout the export was made for."""
